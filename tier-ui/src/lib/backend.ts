@@ -111,11 +111,13 @@ export function addIgnoredRoot(rootPath: string): void {
   if (!norm) return;
   const existing = loadIgnoredRoots();
   if (existing.some((p) => p.toLowerCase() === norm.toLowerCase())) return;
+  const updated = [...existing, norm];
   try {
-    localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify([...existing, norm]));
+    localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify(updated));
   } catch {
     // ignore
   }
+  persistUiStateToDisk('ignored.json', updated);
 }
 
 export function removeIgnoredRoot(rootPath: string): void {
@@ -126,6 +128,7 @@ export function removeIgnoredRoot(rootPath: string): void {
   } catch {
     // ignore
   }
+  persistUiStateToDisk('ignored.json', filtered);
 }
 
 export interface PostGameNotification {
@@ -183,6 +186,7 @@ export function appendActivityLog(
   } catch {
     // ignore
   }
+  persistUiStateToDisk('activity.json', updated);
   return updated;
 }
 
@@ -192,6 +196,7 @@ export function clearActivityLog(): ActivityLogItem[] {
   } catch {
     // ignore
   }
+  persistUiStateToDisk('activity.json', []);
   return [];
 }
 
@@ -329,6 +334,16 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+function persistUiStateToDisk(filename: string, data: unknown): void {
+  if (!isTauriRuntime()) return;
+  void invoke('save_ui_state', {
+    filename,
+    content: JSON.stringify(data, null, 2),
+  }).catch(() => {
+    // ignore background persistence failure
+  });
+}
+
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -341,6 +356,7 @@ export function loadSettings(): AppSettings {
 
 export function saveSettings(settings: AppSettings): void {
   localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  persistUiStateToDisk('settings.json', settings);
 }
 
 export function getAiOptions(settings?: AppSettings): TierAiOptions {
@@ -462,6 +478,7 @@ function loadMockProjects(): ProjectItem[] {
 function saveMockProjects(projects: ProjectItem[]): void {
   const key = isTauriRuntime() ? TAURI_PROJECTS_STORAGE_KEY : PROJECTS_STORAGE_KEY;
   localStorage.setItem(key, JSON.stringify(projects));
+  persistUiStateToDisk('projects.json', projects);
 }
 
 // --- Unified Backend API ---
@@ -477,6 +494,56 @@ function buildScanConfig(settings: AppSettings) {
 
 export const backend = {
   isTauri: isTauriRuntime,
+
+  async hydrateFromDisk(): Promise<{
+    projects: ProjectItem[];
+    settings: AppSettings;
+    activityLog: ActivityLogItem[];
+  }> {
+    if (!isTauriRuntime()) {
+      return {
+        projects: loadMockProjects(),
+        settings: loadSettings(),
+        activityLog: loadActivityLog(),
+      };
+    }
+
+    const loadOrMigrate = async <T>(
+      filename: string,
+      fallback: () => T,
+    ): Promise<T> => {
+      try {
+        const raw = await invoke<string | null>('load_ui_state', { filename });
+        if (raw) {
+          return JSON.parse(raw) as T;
+        }
+      } catch {
+        // ignore read/parse error
+      }
+      const local = fallback();
+      persistUiStateToDisk(filename, local);
+      return local;
+    };
+
+    const [diskProjects, diskSettings, diskActivity, diskIgnored] = await Promise.all([
+      loadOrMigrate<ProjectItem[]>('projects.json', loadMockProjects),
+      loadOrMigrate<AppSettings>('settings.json', loadSettings),
+      loadOrMigrate<ActivityLogItem[]>('activity.json', loadActivityLog),
+      loadOrMigrate<string[]>('ignored.json', loadIgnoredRoots),
+    ]);
+
+    const mergedSettings = { ...DEFAULT_SETTINGS, ...diskSettings };
+    localStorage.setItem(TAURI_PROJECTS_STORAGE_KEY, JSON.stringify(diskProjects));
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(mergedSettings));
+    localStorage.setItem(ACTIVITY_LOG_KEY, JSON.stringify(diskActivity));
+    localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify(diskIgnored));
+
+    return {
+      projects: diskProjects,
+      settings: mergedSettings,
+      activityLog: diskActivity,
+    };
+  },
 
   async getRuntimeInfo(): Promise<RuntimeInfo> {
     if (isTauriRuntime()) {

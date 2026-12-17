@@ -223,6 +223,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void (async () => {
+      const hydrated = await backend.hydrateFromDisk();
+      setProjects(hydrated.projects);
+      setSettings(hydrated.settings);
+      setActivityLog(hydrated.activityLog);
+      await refreshForTab(activeTab);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     void refreshForTab(activeTab);
   }, [activeTab, refreshForTab]);
 

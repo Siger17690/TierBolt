@@ -245,8 +245,67 @@ fn available_disk_bytes_for_path(path: &Path) -> u64 {
     best_avail
 }
 
+fn merge_portable_into_installed(portable_dir: &Path, installed_dir: &Path) {
+    let marker = portable_dir.join(".merged_to_installed");
+    if marker.exists() {
+        return;
+    }
+
+    // Merge projects.json (dedup by root_path case-insensitive)
+    let port_proj = portable_dir.join("projects.json");
+    let inst_proj = installed_dir.join("projects.json");
+    if port_proj.exists() {
+        if let Ok(port_raw) = std::fs::read_to_string(&port_proj) {
+            if let Ok(port_arr) = serde_json::from_str::<Vec<serde_json::Value>>(&port_raw) {
+                let mut merged = if inst_proj.exists() {
+                    std::fs::read_to_string(&inst_proj)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                for item in port_arr {
+                    let root = item
+                        .get("root_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let exists = !root.is_empty()
+                        && merged.iter().any(|m| {
+                            m.get("root_path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                == root
+                        });
+                    if !exists {
+                        merged.push(item);
+                    }
+                }
+                if let Ok(json) = serde_json::to_string_pretty(&merged) {
+                    let _ = std::fs::write(&inst_proj, json);
+                }
+            }
+        }
+    }
+
+    // Copy settings/activity/ignored if missing in installed dir
+    for fname in ["settings.json", "activity.json", "ignored.json"] {
+        let src = portable_dir.join(fname);
+        let dst = installed_dir.join(fname);
+        if src.exists() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    let _ = std::fs::write(&marker, b"merged");
+}
+
 /// Detects whether TierBolt is running in Portable mode (`TIERBOLT_PORTABLE=1` or `portable.flag`
 /// next to the executable) vs Installed mode (`%LOCALAPPDATA%\TierBolt`).
+/// If Portable is launched on a PC that already has Installed TierBolt data, merges any prior
+/// portable data into Installed and runs with the unified Installed data directory.
 fn detect_app_mode() -> (AppMode, PathBuf) {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -261,19 +320,27 @@ fn detect_app_mode() -> (AppMode, PathBuf) {
         .map(|d| d.join("portable.flag").exists())
         .unwrap_or(false);
 
-    if portable_env || portable_flag {
-        let base = exe_dir.unwrap_or_else(|| PathBuf::from("."));
-        let data_dir = base.join("data");
-        let _ = std::fs::create_dir_all(&data_dir);
-        return (AppMode::Portable, data_dir.join("journal.db"));
-    }
-
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let data_dir = local_app_data.join("TierBolt");
-    let _ = std::fs::create_dir_all(&data_dir);
-    (AppMode::Installed, data_dir.join("journal.db"))
+    let installed_dir = local_app_data.join("TierBolt");
+    let installed_db = installed_dir.join("journal.db");
+
+    if portable_env || portable_flag {
+        let base = exe_dir.unwrap_or_else(|| PathBuf::from("."));
+        let portable_dir = base.join("data");
+        if installed_db.exists() {
+            if portable_dir.exists() {
+                merge_portable_into_installed(&portable_dir, &installed_dir);
+            }
+            return (AppMode::Installed, installed_db);
+        }
+        let _ = std::fs::create_dir_all(&portable_dir);
+        return (AppMode::Portable, portable_dir.join("journal.db"));
+    }
+
+    let _ = std::fs::create_dir_all(&installed_dir);
+    (AppMode::Installed, installed_db)
 }
 
 fn journal_path() -> PathBuf {
@@ -1263,6 +1330,45 @@ fn get_recovery_status() -> Result<RecoveryStatusPayload, String> {
     })
 }
 
+fn is_allowed_ui_state_file(filename: &str) -> bool {
+    matches!(
+        filename,
+        "projects.json" | "settings.json" | "activity.json" | "ignored.json"
+    )
+}
+
+#[tauri::command]
+fn load_ui_state(filename: String) -> Result<Option<String>, String> {
+    if !is_allowed_ui_state_file(&filename) {
+        return Err("invalid ui state filename".to_string());
+    }
+    let dir = journal_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = dir.join(filename);
+    if !path.exists() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|e| format!("failed to read ui state: {e}"))
+}
+
+#[tauri::command]
+fn save_ui_state(filename: String, content: String) -> Result<(), String> {
+    if !is_allowed_ui_state_file(&filename) {
+        return Err("invalid ui state filename".to_string());
+    }
+    let dir = journal_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(filename);
+    std::fs::write(&path, content).map_err(|e| format!("failed to save ui state: {e}"))
+}
+
 #[tauri::command]
 fn open_log_folder() -> Result<String, String> {
     let path = log_file_path();
@@ -1323,6 +1429,15 @@ fn sync_watcher_state(
     cfg.ssd_quota_bytes = ssd_quota_bytes;
     cfg.lru_cooldown_hours = lru_cooldown_hours;
     Ok(())
+}
+
+fn roots_overlap(a: &str, b: &str) -> bool {
+    let al = a.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let bl = b.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    if al.is_empty() || bl.is_empty() {
+        return false;
+    }
+    al == bl || al.starts_with(&format!("{bl}\\")) || bl.starts_with(&format!("{al}\\"))
 }
 
 fn is_launcher_or_helper_exe(exe_path: &Path) -> bool {
@@ -1507,8 +1622,10 @@ fn spawn_in_app_watcher(
                             let already_known = cfg_snapshot
                                 .projects
                                 .iter()
-                                .any(|p| p.root_path.to_ascii_lowercase() == root_lower)
-                                || newly_detected_roots.contains(&root_lower);
+                                .any(|p| roots_overlap(&p.root_path, &root_str))
+                                || newly_detected_roots
+                                    .iter()
+                                    .any(|r| roots_overlap(r, &root_str));
 
                             if !is_ignored && !already_known {
                                 if let Ok(assets) = scan_directory(&root_dir, &ScanConfig::default()) {
@@ -1787,6 +1904,8 @@ pub fn run() {
             validate_cache_integrity,
             sync_watcher_state,
             open_log_folder,
+            load_ui_state,
+            save_ui_state,
             get_recovery_status,
             get_ramdisk_status,
             mount_ramdisk,
