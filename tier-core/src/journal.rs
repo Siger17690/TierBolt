@@ -414,6 +414,27 @@ impl JournalDb {
                 Ok(JournalState::RolledBack)
             }
             JournalState::Verified | JournalState::BackupRenamed => {
+                let restore_tmp = restore_tmp_path(&entry.source_path);
+                if entry.operation == JournalOperation::Restore {
+                    let src_exists = fs::symlink_metadata(&entry.source_path).is_ok();
+                    if !src_exists && fs::symlink_metadata(&restore_tmp).is_ok() {
+                        fs::rename(&restore_tmp, &entry.source_path)?;
+                        if fs::symlink_metadata(&entry.target_path).is_ok() {
+                            let _ = fs::remove_file(&entry.target_path);
+                        }
+                        self.update_state(&entry.tx_id, JournalState::Completed, None)?;
+                        let _ = self.deactivate_boost(&entry.source_path);
+                        entry.state = JournalState::Completed;
+                        return Ok(JournalState::Completed);
+                    }
+                    if fs::symlink_metadata(&restore_tmp).is_ok() {
+                        fs::remove_file(&restore_tmp)?;
+                    }
+                    self.update_state(&entry.tx_id, JournalState::RolledBack, None)?;
+                    entry.state = JournalState::RolledBack;
+                    return Ok(JournalState::RolledBack);
+                }
+
                 let bak = backup_path(&entry.source_path);
                 if fs::symlink_metadata(&bak).is_ok() {
                     if let Ok(meta) = fs::symlink_metadata(&entry.source_path) {
@@ -425,12 +446,13 @@ impl JournalDb {
                         fs::rename(&bak, &entry.source_path)?;
                     }
                 }
-                if entry.operation == JournalOperation::Boost
-                    && fs::symlink_metadata(&entry.target_path).is_ok()
-                {
+                // Only remove the SSD target if the original HDD source is confirmed intact (not a symlink).
+                let src_intact = fs::symlink_metadata(&entry.source_path)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if src_intact && fs::symlink_metadata(&entry.target_path).is_ok() {
                     fs::remove_file(&entry.target_path)?;
                 }
-                let restore_tmp = restore_tmp_path(&entry.source_path);
                 if fs::symlink_metadata(&restore_tmp).is_ok() {
                     fs::remove_file(&restore_tmp)?;
                 }
@@ -454,12 +476,19 @@ impl JournalDb {
                     entry.state = JournalState::Completed;
                     Ok(JournalState::Completed)
                 } else {
+                    let bak_exists = fs::symlink_metadata(&bak).is_ok();
+                    if !bak_exists {
+                        // Never delete `entry.target_path` if no `.tier_bak` exists: preserve the sole SSD copy!
+                        return Err(CoreError::InvalidState(format!(
+                            "cannot rollback {}: symlink invalid and .tier_bak missing; preserving SSD target {}",
+                            entry.tx_id,
+                            entry.target_path.display()
+                        )));
+                    }
                     if fs::symlink_metadata(&entry.source_path).is_ok() {
                         let _ = fs::remove_file(&entry.source_path);
                     }
-                    if fs::symlink_metadata(&bak).is_ok() {
-                        fs::rename(&bak, &entry.source_path)?;
-                    }
+                    fs::rename(&bak, &entry.source_path)?;
                     if fs::symlink_metadata(&entry.target_path).is_ok() {
                         let _ = fs::remove_file(&entry.target_path);
                     }
@@ -715,5 +744,52 @@ mod tests {
         assert_eq!(report.cleaned_bytes, b"old-cached-data".len() as u64);
         assert!(!dst_patched.exists());
         assert_eq!(db.list_active_boosted().expect("active").len(), 1);
+    }
+
+    #[test]
+    fn recovery_preserves_ssd_target_when_backup_missing_in_symlink_created() {
+        let temp = TempDirGuard::new("preserve_ssd");
+        let db = JournalDb::open(temp.path.join("journal.db")).expect("open db");
+
+        let src = temp.path.join("hdd/sole.pak");
+        let dst = temp.path.join("ssd/sole.pak");
+        write_text(&dst, b"sole-surviving-copy-on-ssd");
+
+        let tx = db
+            .begin_transaction(&src, &dst, JournalOperation::Boost, 26)
+            .expect("begin");
+        db.update_state(&tx.tx_id, JournalState::SymlinkCreated, Some("abc"))
+            .expect("update symlink_created");
+
+        let report = db.recover_incomplete_transactions().expect("recover");
+        assert_eq!(report.rolled_back, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(dst.exists());
+        assert_eq!(fs::read(&dst).expect("read"), b"sole-surviving-copy-on-ssd");
+    }
+
+    #[test]
+    fn recovery_completes_interrupted_restore_from_restore_tmp() {
+        let temp = TempDirGuard::new("recover_restore");
+        let db = JournalDb::open(temp.path.join("journal.db")).expect("open db");
+
+        let src = temp.path.join("hdd/restored.pak");
+        let dst = temp.path.join("ssd/restored.pak");
+        let restore_tmp = restore_tmp_path(&src);
+        write_text(&restore_tmp, b"verified-restored-bytes");
+        write_text(&dst, b"verified-restored-bytes");
+
+        let tx = db
+            .begin_transaction(&src, &dst, JournalOperation::Restore, 23)
+            .expect("begin");
+        db.update_state(&tx.tx_id, JournalState::Verified, Some("abc"))
+            .expect("update verified");
+
+        let report = db.recover_incomplete_transactions().expect("recover");
+        assert_eq!(report.completed, 1);
+        assert!(src.exists());
+        assert!(!restore_tmp.exists());
+        assert!(!dst.exists());
+        assert_eq!(fs::read(&src).expect("read"), b"verified-restored-bytes");
     }
 }

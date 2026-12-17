@@ -21,6 +21,7 @@
   --btn-primary-hover: #e4e4e7;
   --accent-amber: #f59e0b;
   --accent-amber-text: #fbbf24;
+  --bg-backdrop: rgba(0, 0, 0, 0.72);
   --scroll-track: #0d0d0e;
   --scroll-thumb: #27272a;
   --scroll-thumb-hover: #3f3f46;
@@ -47,6 +48,7 @@
   --btn-primary-hover: #27272a;
   --accent-amber: #d97706;
   --accent-amber-text: #b45309;
+  --bg-backdrop: rgba(24, 24, 27, 0.45);
   --scroll-track: #f4f4f5;
   --scroll-thumb: #d4d4d8;
   --scroll-thumb-hover: #a1a1aa;

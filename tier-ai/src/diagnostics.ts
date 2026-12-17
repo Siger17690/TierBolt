@@ -110,6 +110,8 @@ export async function explainDiagnosticError(
 ): Promise<DiagnosticExplanation> {
   const sanitizedContext: DiagnosticContext = {
     ...context,
+    errorCode: context.errorCode ? maskUserInPath(context.errorCode) : context.errorCode,
+    operation: context.operation ? maskUserInPath(context.operation) : context.operation,
     rawLog: maskUserInPath(context.rawLog).slice(0, 4000),
   };
 

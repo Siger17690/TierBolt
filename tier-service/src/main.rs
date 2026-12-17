@@ -79,12 +79,14 @@ async fn run_service_runtime(
     let watcher_config = Arc::new(Mutex::new(WatcherConfig::default()));
     let state = Arc::new(ServiceState::new(
         Arc::clone(&journal),
+        db_path.clone(),
         Arc::clone(&watcher_config),
         Arc::clone(&active_ramdisk),
     ));
 
     let watcher_handle = tokio::spawn(watcher::run_watcher(
         Arc::clone(&journal),
+        db_path,
         Arc::clone(&watcher_config),
         Arc::clone(&active_ramdisk),
         shutdown_rx.clone(),
@@ -94,9 +96,13 @@ async fn run_service_runtime(
 
     // Ensure RAMDisk is synced to persistent storage on shutdown
     {
-        let rd_guard = active_ramdisk.lock().await;
-        if let Some(rd_cfg) = rd_guard.as_ref() {
-            if let Err(err) = ramdisk::sync_ramdisk(&rd_cfg.mount_point, &rd_cfg.backup_dir) {
+        let rd_cfg = active_ramdisk.lock().await.clone();
+        if let Some(rd_cfg) = rd_cfg {
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                ramdisk::sync_ramdisk(&rd_cfg.mount_point, &rd_cfg.backup_dir)
+            })
+            .await
+            {
                 warn!(%err, "Failed to sync RAMDisk during shutdown");
             }
         }
@@ -237,13 +243,12 @@ mod windows_service {
                 set_service_status(ctx.status_handle, SERVICE_STOP_PENDING, 0, 15_000);
 
                 // Synchronously flush RAMDisk to persistent backup before OS shuts down
-                if let Ok(guard) = ctx.active_ramdisk.try_lock() {
-                    if let Some(rd_cfg) = guard.as_ref() {
-                        if let Err(err) =
-                            ramdisk::sync_ramdisk(&rd_cfg.mount_point, &rd_cfg.backup_dir)
-                        {
-                            warn!(%err, "Failed to sync RAMDisk during SERVICE_CONTROL_PRESHUTDOWN");
-                        }
+                let rd_cfg = ctx.active_ramdisk.blocking_lock().clone();
+                if let Some(rd_cfg) = rd_cfg {
+                    if let Err(err) =
+                        ramdisk::sync_ramdisk(&rd_cfg.mount_point, &rd_cfg.backup_dir)
+                    {
+                        warn!(%err, "Failed to sync RAMDisk during SERVICE_CONTROL_PRESHUTDOWN");
                     }
                 }
 

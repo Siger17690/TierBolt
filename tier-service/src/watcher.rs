@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -58,6 +58,7 @@ fn now_epoch_secs() -> u64 {
 /// - Enforces 48h cooldown + Smart LRU eviction when SSD quota is exceeded.
 pub async fn run_watcher(
     journal: Arc<Mutex<JournalDb>>,
+    journal_path: PathBuf,
     config: Arc<Mutex<WatcherConfig>>,
     active_ramdisk: Arc<Mutex<Option<RamDiskConfig>>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -129,10 +130,20 @@ pub async fn run_watcher(
             .collect();
         if !exited_games.is_empty() {
             info!(?exited_games, "Detected watched game exit; syncing RAMDisk if mounted");
-            let ramdisk_guard = active_ramdisk.lock().await;
-            if let Some(rd_cfg) = ramdisk_guard.as_ref() {
-                if let Err(err) = ramdisk::sync_ramdisk(&rd_cfg.mount_point, &rd_cfg.backup_dir) {
-                    warn!(%err, "Failed to sync RAMDisk on game exit");
+            let rd_cfg = active_ramdisk.lock().await.clone();
+            if let Some(rd_cfg) = rd_cfg {
+                let sync_res = tokio::task::spawn_blocking(move || {
+                    ramdisk::sync_ramdisk(&rd_cfg.mount_point, &rd_cfg.backup_dir)
+                })
+                .await;
+                match sync_res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        warn!(%err, "Failed to sync RAMDisk on game exit");
+                    }
+                    Err(err) => {
+                        warn!(%err, "RAMDisk sync task failed on game exit");
+                    }
                 }
             }
         }
@@ -141,20 +152,25 @@ pub async fn run_watcher(
         // Run cache integrity check + cooldown + Smart LRU eviction check every 60 seconds
         if now.saturating_sub(last_eviction_check) >= 60 {
             last_eviction_check = now;
+            let jpath = journal_path.clone();
+            if let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
+                let db = JournalDb::open(&jpath)?;
+                db.validate_active_entries()
+            })
+            .await
             {
-                let db = journal.lock().await;
-                if let Ok(report) = db.validate_active_entries() {
-                    if report.patched_count > 0 || report.broken_count > 0 {
-                        info!(
-                            patched = report.patched_count,
-                            broken = report.broken_count,
-                            cleaned_bytes = report.cleaned_bytes,
-                            "Periodic cache integrity check completed"
-                        );
-                    }
+                if report.patched_count > 0 || report.broken_count > 0 {
+                    info!(
+                        patched = report.patched_count,
+                        broken = report.broken_count,
+                        cleaned_bytes = report.cleaned_bytes,
+                        "Periodic cache integrity check completed"
+                    );
                 }
             }
-            if let Err(err) = enforce_lru_and_cooldown(&journal, &cfg_snapshot, now).await {
+            if let Err(err) =
+                enforce_lru_and_cooldown(&journal, &journal_path, &cfg_snapshot, now).await
+            {
                 warn!(%err, "Smart LRU eviction pass failed");
             }
         }
@@ -166,6 +182,7 @@ pub async fn run_watcher(
 /// 2. Total SSD cache usage exceeds `ssd_quota_bytes`.
 async fn enforce_lru_and_cooldown(
     journal: &Arc<Mutex<JournalDb>>,
+    journal_path: &Path,
     cfg: &WatcherConfig,
     now: u64,
 ) -> Result<(), String> {
@@ -214,16 +231,31 @@ async fn enforce_lru_and_cooldown(
             "Evicting LRU asset from SSD back to HDD"
         );
 
-        let db = journal.lock().await;
-        match restore_file(&db, &entry.source_path, &entry.target_path) {
-            Ok(_) => {
+        let jpath = journal_path.to_path_buf();
+        let src = entry.source_path.clone();
+        let dst = entry.target_path.clone();
+        let restore_res = tokio::task::spawn_blocking(move || {
+            let db = JournalDb::open(&jpath)?;
+            restore_file(&db, &src, &dst)
+        })
+        .await;
+
+        match restore_res {
+            Ok(Ok(_)) => {
                 total_ssd_used = total_ssd_used.saturating_sub(entry.file_size);
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    source = %entry.source_path.display(),
+                    %err,
+                    "Failed to evict asset; will retry on next pass"
+                );
             }
             Err(err) => {
                 warn!(
                     source = %entry.source_path.display(),
                     %err,
-                    "Failed to evict asset; will retry on next pass"
+                    "Eviction task failed to join; will retry on next pass"
                 );
             }
         }

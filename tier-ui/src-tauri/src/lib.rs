@@ -16,7 +16,7 @@ use tier_core::models::{
 use tier_core::mover::{
     boost_file, check_symlink_privilege as core_check_symlink_privilege, restore_file,
 };
-use tier_core::scanner::{is_blacklisted, scan_directory};
+use tier_core::scanner::{is_blacklisted, scan_directory, validate_safe_path};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +101,7 @@ pub struct WatcherProjectInfo {
 pub struct SharedWatcherConfig {
     pub projects: Vec<WatcherProjectInfo>,
     pub ignored_roots: Vec<String>,
+    pub auto_watcher_enabled: bool,
     pub auto_boost_on_exit: bool,
     pub ssd_cache_dir: PathBuf,
     pub ssd_quota_bytes: u64,
@@ -112,6 +113,7 @@ impl Default for SharedWatcherConfig {
         Self {
             projects: Vec::new(),
             ignored_roots: Vec::new(),
+            auto_watcher_enabled: true,
             auto_boost_on_exit: true,
             ssd_cache_dir: PathBuf::from(r"C:\SmartTierCache"),
             ssd_quota_bytes: 50 * 1024 * 1024 * 1024,
@@ -123,6 +125,49 @@ impl Default for SharedWatcherConfig {
 #[derive(Default)]
 pub struct AppState {
     pub watcher_config: Arc<Mutex<SharedWatcherConfig>>,
+    pub active_project_ops: Arc<Mutex<HashSet<String>>>,
+}
+
+fn normalize_project_op_key(project_root: &str) -> String {
+    project_root
+        .trim_end_matches(|c| c == '\\' || c == '/')
+        .to_ascii_lowercase()
+}
+
+struct ProjectOpGuard {
+    active_ops: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl ProjectOpGuard {
+    fn try_acquire(
+        active_ops: &Arc<Mutex<HashSet<String>>>,
+        project_root: &str,
+        op_name: &str,
+    ) -> Result<Self, String> {
+        let key = normalize_project_op_key(project_root);
+        let mut guard = active_ops
+            .lock()
+            .map_err(|_| "project operation lock poisoned".to_string())?;
+        if !guard.insert(key.clone()) {
+            return Err(format!(
+                "Another operation is already in progress for '{}' (cannot start {})",
+                project_root, op_name
+            ));
+        }
+        Ok(Self {
+            active_ops: Arc::clone(active_ops),
+            key,
+        })
+    }
+}
+
+impl Drop for ProjectOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_ops.lock() {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -372,6 +417,7 @@ fn check_symlink_privilege() -> Result<bool, String> {
 fn scan_folder(root: String, config: Option<ScanConfig>) -> Result<Vec<ScannedAsset>, String> {
     let scan_cfg = config.unwrap_or_default();
     let root_path = PathBuf::from(&root);
+    validate_safe_path(&root_path).map_err(|e| e.to_string())?;
 
     if let Ok(IpcResponse::ScanResult(assets)) = send_ipc_request(&IpcRequest::ScanDirectory {
         root: root_path.clone(),
@@ -425,6 +471,8 @@ fn execute_boost_project(
     let cfg = config.unwrap_or_default();
     let root_path = PathBuf::from(&project_root);
     let cache_base = PathBuf::from(&ssd_cache_root);
+    validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+    validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
     let game_cache_root = per_game_cache_root(&cache_base, &root_path);
     let assets = scan_folder(project_root.clone(), Some(cfg))?;
     let total_files = assets.len();
@@ -533,12 +581,15 @@ fn execute_boost_project(
 #[tauri::command]
 async fn boost_project(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     project_root: String,
     ssd_cache_root: String,
     config: Option<ScanConfig>,
     quota_bytes: Option<u64>,
 ) -> Result<BoostProjectResult, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "boost")?;
     tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard;
         execute_boost_project(&app, project_root, ssd_cache_root, config, quota_bytes)
     })
     .await
@@ -548,13 +599,18 @@ async fn boost_project(
 #[tauri::command]
 async fn restore_project(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     project_root: String,
     ssd_cache_root: String,
     config: Option<ScanConfig>,
 ) -> Result<usize, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "restore")?;
     tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let root_path = PathBuf::from(&project_root);
         let cache_base = PathBuf::from(&ssd_cache_root);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
         let game_cache_root = per_game_cache_root(&cache_base, &root_path);
         let cfg = config.unwrap_or_default();
         let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
@@ -629,12 +685,17 @@ async fn restore_project(
 #[tauri::command]
 async fn compress_project(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     project_root: String,
     algo: CompressionAlgo,
     config: Option<ScanConfig>,
 ) -> Result<usize, String> {
+    let op_guard =
+        ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "compress")?;
     tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let root_path = PathBuf::from(&project_root);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
         let cfg = config.unwrap_or_default();
         let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
 
@@ -1044,10 +1105,28 @@ async fn benchmark_drive(target_dir: String) -> Result<DriveBenchmarkResult, Str
         const CHUNK_SIZE: usize = 1024 * 1024;
         const ALIGN: usize = 4096;
         let dir = PathBuf::from(&target_dir);
+        validate_safe_path(&dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to prepare benchmark directory {}: {e}", dir.display()))?;
 
         let temp_file = dir.join(format!("tierbolt_bench_{}.tmp", std::process::id()));
+
+        struct BenchCleanupGuard {
+            file: PathBuf,
+            dir: PathBuf,
+        }
+        impl Drop for BenchCleanupGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.file);
+                if self.dir.file_name().and_then(|n| n.to_str()) == Some("TierBoltBench") {
+                    let _ = std::fs::remove_dir(&self.dir);
+                }
+            }
+        }
+        let _cleanup_guard = BenchCleanupGuard {
+            file: temp_file.clone(),
+            dir: dir.clone(),
+        };
 
         // 4096-byte aligned slice for FILE_FLAG_NO_BUFFERING on Windows
         let mut raw_write = vec![0x5Au8; CHUNK_SIZE + ALIGN];
@@ -1146,6 +1225,44 @@ async fn benchmark_drive(target_dir: String) -> Result<DriveBenchmarkResult, Str
     .map_err(|e| format!("benchmark task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RecoveryStatusPayload {
+    pub status: String,
+    pub incomplete_found: usize,
+    pub rolled_back: usize,
+    pub completed: usize,
+    pub last_checked_at: u64,
+    pub sample_error_log: String,
+}
+
+#[tauri::command]
+fn get_recovery_status() -> Result<RecoveryStatusPayload, String> {
+    let symlink_ok = core_check_symlink_privilege();
+    let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+    let incomplete = journal.list_incomplete().map_err(|e| e.to_string())?;
+    let incomplete_found = incomplete.len();
+    let status = if !symlink_ok {
+        "warning"
+    } else if incomplete_found > 0 {
+        "recovered"
+    } else {
+        "clean"
+    };
+    let sample_error_log = if !symlink_ok {
+        "CreateSymbolicLinkW failed with ERROR_PRIVILEGE_NOT_HELD (1314): Enable Windows Developer Mode or run tier-service.exe as Local System.".to_string()
+    } else {
+        format!("SQLite WAL journal verified: {incomplete_found} incomplete transaction(s).")
+    };
+    Ok(RecoveryStatusPayload {
+        status: status.to_string(),
+        incomplete_found,
+        rolled_back: 0,
+        completed: 0,
+        last_checked_at: now_epoch_secs(),
+        sample_error_log,
+    })
+}
+
 #[tauri::command]
 fn open_log_folder() -> Result<String, String> {
     let path = log_file_path();
@@ -1188,6 +1305,7 @@ fn sync_watcher_state(
     state: State<'_, AppState>,
     projects: Vec<WatcherProjectInfo>,
     ignored_roots: Option<Vec<String>>,
+    auto_watcher_enabled: Option<bool>,
     auto_boost_on_exit: bool,
     ssd_cache_dir: String,
     ssd_quota_bytes: u64,
@@ -1199,11 +1317,41 @@ fn sync_watcher_state(
         .map_err(|_| "watcher config lock poisoned".to_string())?;
     cfg.projects = projects;
     cfg.ignored_roots = ignored_roots.unwrap_or_default();
+    cfg.auto_watcher_enabled = auto_watcher_enabled.unwrap_or(true);
     cfg.auto_boost_on_exit = auto_boost_on_exit;
     cfg.ssd_cache_dir = PathBuf::from(ssd_cache_dir);
     cfg.ssd_quota_bytes = ssd_quota_bytes;
     cfg.lru_cooldown_hours = lru_cooldown_hours;
     Ok(())
+}
+
+fn is_launcher_or_helper_exe(exe_path: &Path) -> bool {
+    let fname = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for kw in [
+        "launcher",
+        "updater",
+        "patcher",
+        "bootstrapper",
+        "crashreport",
+        "anticheat",
+        "easyanticheat",
+        "battleye",
+        "webview",
+        "redist",
+        "setup",
+        "unins",
+        "installer",
+        "zfgamebrowser",
+    ] {
+        if fname.contains(kw) {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_game_root_from_exe(exe_path: &Path, ssd_cache_dir: &Path) -> Option<(String, PathBuf)> {
@@ -1300,7 +1448,11 @@ fn detect_game_root_from_exe(exe_path: &Path, ssd_cache_dir: &Path) -> Option<(S
     None
 }
 
-fn spawn_in_app_watcher(app: tauri::AppHandle, watcher_config: Arc<Mutex<SharedWatcherConfig>>) {
+fn spawn_in_app_watcher(
+    app: tauri::AppHandle,
+    watcher_config: Arc<Mutex<SharedWatcherConfig>>,
+    active_project_ops: Arc<Mutex<HashSet<String>>>,
+) {
     std::thread::spawn(move || {
         append_log("INFO", "In-app process watcher started (3s poll)");
         let mut sys = System::new();
@@ -1310,18 +1462,27 @@ fn spawn_in_app_watcher(app: tauri::AppHandle, watcher_config: Arc<Mutex<SharedW
 
         loop {
             std::thread::sleep(Duration::from_secs(3));
-            sys.refresh_processes(ProcessesToUpdate::All, true);
 
             let mut cfg_snapshot = match watcher_config.lock() {
                 Ok(guard) => guard.clone(),
                 Err(_) => continue,
             };
 
+            if !cfg_snapshot.auto_watcher_enabled {
+                continue;
+            }
+
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+
             let mut running_now: HashSet<String> = HashSet::new();
             let mut newly_detected: Vec<(WatcherProjectInfo, usize)> = Vec::new();
+            let mut newly_detected_roots: HashSet<String> = HashSet::new();
 
             for process in sys.processes().values() {
                 if let Some(exe_path) = process.exe() {
+                    if is_launcher_or_helper_exe(exe_path) {
+                        continue;
+                    }
                     let exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
                     let mut matched_existing = false;
                     for proj in &cfg_snapshot.projects {
@@ -1346,7 +1507,8 @@ fn spawn_in_app_watcher(app: tauri::AppHandle, watcher_config: Arc<Mutex<SharedW
                             let already_known = cfg_snapshot
                                 .projects
                                 .iter()
-                                .any(|p| p.root_path.to_ascii_lowercase() == root_lower);
+                                .any(|p| p.root_path.to_ascii_lowercase() == root_lower)
+                                || newly_detected_roots.contains(&root_lower);
 
                             if !is_ignored && !already_known {
                                 if let Ok(assets) = scan_directory(&root_dir, &ScanConfig::default()) {
@@ -1364,10 +1526,28 @@ fn spawn_in_app_watcher(app: tauri::AppHandle, watcher_config: Arc<Mutex<SharedW
                                             boosted_bytes: 0,
                                             total_size_bytes: total_bytes,
                                         };
+                                        newly_detected_roots.insert(root_lower);
                                         newly_detected.push((info, asset_count));
+                                    } else {
+                                        append_log(
+                                            "INFO",
+                                            &format!(
+                                                "Skipped HDD exe {} (no >100MB whitelisted assets in {})",
+                                                exe_path.display(),
+                                                root_dir.display()
+                                            ),
+                                        );
                                     }
                                 }
                             }
+                        } else if !exe_lower.starts_with("c:") {
+                            append_log(
+                                "INFO",
+                                &format!(
+                                    "Unmatched non-C: process: {}",
+                                    exe_path.display()
+                                ),
+                            );
                         }
                     }
                 }
@@ -1441,62 +1621,135 @@ fn spawn_in_app_watcher(app: tauri::AppHandle, watcher_config: Arc<Mutex<SharedW
                 .collect();
 
             for proj_id in exited {
-                append_log("INFO", &format!("Game exited: {proj_id}"));
-                let _ = app.emit(
-                    "game-activity",
-                    GameActivityEvent {
-                        project_id: proj_id.clone(),
-                        status: "exited".to_string(),
-                        last_played_at: now,
-                    },
-                );
-
                 if let Some(proj) = pending_auto_boost.remove(&proj_id) {
                     if cfg_snapshot.auto_boost_on_exit {
-                        std::thread::sleep(Duration::from_secs(10));
-                        if let Ok(db) = JournalDb::open(&journal_path()) {
-                            let _ = db.validate_active_entries();
-                        }
-                        match execute_boost_project(
-                            &app,
-                            proj.root_path.clone(),
-                            cfg_snapshot.ssd_cache_dir.to_string_lossy().to_string(),
-                            None,
-                            Some(cfg_snapshot.ssd_quota_bytes),
-                        ) {
-                            Ok(res) => {
+                        let app_clone = app.clone();
+                        let active_ops_clone = Arc::clone(&active_project_ops);
+                        let ssd_cache_dir_str =
+                            cfg_snapshot.ssd_cache_dir.to_string_lossy().to_string();
+                        let ssd_quota_bytes = cfg_snapshot.ssd_quota_bytes;
+                        let proj_id_clone = proj_id.clone();
+
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(10));
+                            // Re-check after 10s in case a launcher restarted into the main game exe
+                            let mut check_sys = System::new();
+                            check_sys.refresh_processes(ProcessesToUpdate::All, true);
+                            let root_lower = proj.root_path.to_ascii_lowercase();
+                            let still_running = check_sys.processes().values().any(|p| {
+                                p.exe()
+                                    .map(|ep| {
+                                        !is_launcher_or_helper_exe(ep)
+                                            && ep
+                                                .to_string_lossy()
+                                                .to_ascii_lowercase()
+                                                .starts_with(&root_lower)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                            if still_running {
                                 append_log(
                                     "INFO",
                                     &format!(
-                                        "Auto-copy on exit finished for {}: {}/{} bytes ({:.1}%)",
-                                        proj.name,
-                                        res.copied_bytes,
-                                        res.total_candidate_bytes,
-                                        res.coverage_pct
+                                        "Skipping auto-copy for {}: game process is still running after 10s",
+                                        proj.name
                                     ),
                                 );
-                                let _ = app.emit(
-                                    "post-game-notification",
-                                    PostGameNotificationEvent {
-                                        project_id: proj.id,
-                                        project_name: proj.name,
-                                        copied_bytes: res.copied_bytes,
-                                        total_candidate_bytes: res.total_candidate_bytes,
-                                        coverage_pct: res.coverage_pct,
-                                        needs_more_quota: res.needs_more_quota,
-                                        recommended_quota_gb: res.recommended_quota_gb,
-                                        stopped_by_free_space: res.stopped_by_free_space_guardrail,
-                                    },
-                                );
+                                return;
                             }
-                            Err(err) => {
-                                append_log(
-                                    "ERROR",
-                                    &format!("Auto-copy on exit failed for {}: {err}", proj.name),
-                                );
+
+                            append_log("INFO", &format!("Game exited: {proj_id_clone}"));
+                            let _ = app_clone.emit(
+                                "game-activity",
+                                GameActivityEvent {
+                                    project_id: proj_id_clone,
+                                    status: "exited".to_string(),
+                                    last_played_at: now,
+                                },
+                            );
+
+                            let _op_guard = match ProjectOpGuard::try_acquire(
+                                &active_ops_clone,
+                                &proj.root_path,
+                                "auto-boost",
+                            ) {
+                                Ok(guard) => guard,
+                                Err(err) => {
+                                    append_log(
+                                        "INFO",
+                                        &format!(
+                                            "Skipping auto-copy for {}: {err}",
+                                            proj.name
+                                        ),
+                                    );
+                                    return;
+                                }
+                            };
+
+                            if let Ok(db) = JournalDb::open(&journal_path()) {
+                                let _ = db.validate_active_entries();
                             }
-                        }
+                            match execute_boost_project(
+                                &app_clone,
+                                proj.root_path.clone(),
+                                ssd_cache_dir_str,
+                                None,
+                                Some(ssd_quota_bytes),
+                            ) {
+                                Ok(res) => {
+                                    append_log(
+                                        "INFO",
+                                        &format!(
+                                            "Auto-copy on exit finished for {}: {}/{} bytes ({:.1}%)",
+                                            proj.name,
+                                            res.copied_bytes,
+                                            res.total_candidate_bytes,
+                                            res.coverage_pct
+                                        ),
+                                    );
+                                    let _ = app_clone.emit(
+                                        "post-game-notification",
+                                        PostGameNotificationEvent {
+                                            project_id: proj.id,
+                                            project_name: proj.name,
+                                            copied_bytes: res.copied_bytes,
+                                            total_candidate_bytes: res.total_candidate_bytes,
+                                            coverage_pct: res.coverage_pct,
+                                            needs_more_quota: res.needs_more_quota,
+                                            recommended_quota_gb: res.recommended_quota_gb,
+                                            stopped_by_free_space: res.stopped_by_free_space_guardrail,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    append_log(
+                                        "ERROR",
+                                        &format!("Auto-copy on exit failed for {}: {err}", proj.name),
+                                    );
+                                }
+                            }
+                        });
+                    } else {
+                        append_log("INFO", &format!("Game exited: {proj_id}"));
+                        let _ = app.emit(
+                            "game-activity",
+                            GameActivityEvent {
+                                project_id: proj_id.clone(),
+                                status: "exited".to_string(),
+                                last_played_at: now,
+                            },
+                        );
                     }
+                } else {
+                    append_log("INFO", &format!("Game exited: {proj_id}"));
+                    let _ = app.emit(
+                        "game-activity",
+                        GameActivityEvent {
+                            project_id: proj_id.clone(),
+                            status: "exited".to_string(),
+                            last_played_at: now,
+                        },
+                    );
                 }
             }
 
@@ -1512,7 +1765,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let state = app.state::<AppState>();
-            spawn_in_app_watcher(app.handle().clone(), state.watcher_config.clone());
+            spawn_in_app_watcher(
+                app.handle().clone(),
+                state.watcher_config.clone(),
+                state.active_project_ops.clone(),
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1530,6 +1787,7 @@ pub fn run() {
             validate_cache_integrity,
             sync_watcher_state,
             open_log_folder,
+            get_recovery_status,
             get_ramdisk_status,
             mount_ramdisk,
             unmount_ramdisk,

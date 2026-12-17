@@ -115,10 +115,12 @@ export function LibraryView({
         sizeBytes: a.size_bytes,
         isDirectory: false,
       }));
-      entries.push(
-        { path: `${folderPath.trim()}\\EasyAntiCheat\\EasyAntiCheat_EOS.exe`, sizeBytes: 4_200_000 },
-        { path: `${folderPath.trim()}\\Engine\\Binaries\\Win64\\Shipping.exe`, sizeBytes: 85_000_000 },
-      );
+      if (!backend.isTauri()) {
+        entries.push(
+          { path: `${folderPath.trim()}\\EasyAntiCheat\\EasyAntiCheat_EOS.exe`, sizeBytes: 4_200_000 },
+          { path: `${folderPath.trim()}\\Engine\\Binaries\\Win64\\Shipping.exe`, sizeBytes: 85_000_000 },
+        );
+      }
 
       const aiOpts = {
         ...getAiOptions(settings),
@@ -173,7 +175,7 @@ export function LibraryView({
       id: `proj-${Date.now()}`,
       name: projectName.trim() || 'Custom Project',
       root_path: folderPath.trim(),
-      total_size_bytes: totalBytes > 0 ? totalBytes : 24 * 1024 ** 3,
+      total_size_bytes: totalBytes > 0 || backend.isTauri() ? totalBytes : 24 * 1024 ** 3,
       tiered_size_bytes: 0,
       asset_count: scannedAssets.length,
       status: 'OnHdd',
@@ -192,7 +194,7 @@ export function LibraryView({
   const renderStatus = (proj: ProjectItem) => {
     if (busyProjectId === proj.id || proj.status === 'Transferring') {
       return (
-        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-amber-400">
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--accent-amber-text)]">
           <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
           Transferring
         </span>
@@ -201,7 +203,7 @@ export function LibraryView({
     if (proj.status === 'BoostedOnSsd') {
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-primary)]">
-          <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
           Boosted on SSD
         </span>
       );
@@ -209,14 +211,14 @@ export function LibraryView({
     if (isCompressedStatus(proj.status)) {
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-secondary)]">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
           Compressed ({proj.status.Compressed.toUpperCase()})
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-muted)]">
-        <span className="h-1.5 w-1.5 rounded-full bg-[#52525b]" />
+        <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
         On HDD
       </span>
     );
@@ -247,7 +249,7 @@ export function LibraryView({
           </button>
           <button
             onClick={() => setModalOpen(true)}
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-sm font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-sm font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
           >
             <FolderPlus className="h-4 w-4" strokeWidth={1.5} />
             Add folder
@@ -269,6 +271,7 @@ export function LibraryView({
             </div>
             <button
               onClick={() => setDiscoveredGames(null)}
+              aria-label="Dismiss detected games"
               className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" strokeWidth={1.5} />
@@ -323,7 +326,7 @@ export function LibraryView({
           return (
             <div
               key={proj.id}
-              className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 transition-colors hover:border-white/[0.14]"
+              className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 transition-colors hover:border-[var(--border-input)]"
             >
               <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex min-w-0 items-start gap-3">
@@ -403,7 +406,7 @@ export function LibraryView({
                     <button
                       onClick={() => onBoostProject(proj.id)}
                       disabled={isBusy}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
                       Copy to SSD Cache
@@ -412,7 +415,7 @@ export function LibraryView({
                     <button
                       onClick={() => onRestoreProject(proj.id)}
                       disabled={isBusy}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/25"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
                       Restore to HDD
@@ -423,7 +426,7 @@ export function LibraryView({
                     <button
                       onClick={() => onCompressProject(proj.id, 'Xpress8k')}
                       disabled={isBusy}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/25"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
                       Compress (XPRESS8K)
@@ -434,7 +437,8 @@ export function LibraryView({
                     onClick={() => onRemoveProject(proj.id)}
                     disabled={isBusy}
                     title="Remove from library"
-                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-400 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/25"
+                    aria-label={`Remove ${proj.name} from library`}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                   >
                     <Trash2 className="h-4 w-4" strokeWidth={1.5} />
                   </button>
@@ -447,7 +451,7 @@ export function LibraryView({
                     <span className="truncate text-[var(--text-secondary)]">
                       {transferProgress.current_file} ({transferProgress.file_index}/{transferProgress.total_files})
                     </span>
-                    <span className="text-amber-400">
+                    <span className="text-[var(--accent-amber-text)]">
                       {transferProgress.percent.toFixed(0)}% · {transferProgress.speed_mb_s.toFixed(1)} MB/s
                     </span>
                   </div>
@@ -466,7 +470,7 @@ export function LibraryView({
 
       {/* Add Folder & Classifier Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4">
           <div className="w-full max-w-2xl rounded-2xl border border-[var(--border-input)] bg-[var(--bg-surface)] p-6">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-medium text-[var(--text-primary)]">
@@ -474,6 +478,7 @@ export function LibraryView({
               </h2>
               <button
                 onClick={() => setModalOpen(false)}
+                aria-label="Close modal"
                 className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4 w-4" strokeWidth={1.5} />
@@ -491,7 +496,7 @@ export function LibraryView({
                     value={folderPath}
                     onChange={(e) => setFolderPath(e.target.value)}
                     placeholder="D:\SteamLibrary\steamapps\common\Palworld"
-                    className="h-9 flex-1 rounded-lg border border-[var(--border-input)] bg-[var(--bg-canvas)] px-3 font-mono text-sm text-[var(--text-primary)] focus:border-white/30 focus:outline-none"
+                    className="h-9 flex-1 rounded-lg border border-[var(--border-input)] bg-[var(--bg-canvas)] px-3 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent-amber)] focus:outline-none"
                   />
                   {backend.isTauri() && (
                     <button
@@ -535,7 +540,7 @@ export function LibraryView({
                   </div>
                 )}
                 {scanError && (
-                  <p className="mt-2 font-mono text-xs text-rose-400">{scanError}</p>
+                  <p className="mt-2 font-mono text-xs text-rose-500">{scanError}</p>
                 )}
               </div>
 
@@ -546,7 +551,7 @@ export function LibraryView({
                   value={projectName}
                   onChange={(e) => setProjectName(e.target.value)}
                   placeholder="Detected from folder name"
-                  className="mt-1.5 h-9 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)] focus:border-white/30 focus:outline-none"
+                  className="mt-1.5 h-9 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-amber)] focus:outline-none"
                 />
               </div>
 
@@ -565,7 +570,7 @@ export function LibraryView({
 
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
                     <div>
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-rose-400">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-rose-500">
                         <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
                         Excluded protected dirs
                       </div>
@@ -582,7 +587,7 @@ export function LibraryView({
                     </div>
 
                     <div>
-                      <div className="text-xs font-medium text-emerald-400">
+                      <div className="text-xs font-medium text-emerald-500">
                         Compression: {classification.recommendedCompression}
                       </div>
                       <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -609,7 +614,7 @@ export function LibraryView({
                     {scannedAssets.map((a) => (
                       <div key={a.path} className="flex items-center justify-between text-xs">
                         <span className="truncate font-mono text-[var(--text-secondary)]">{a.relative_path}</span>
-                        <span className="ml-3 shrink-0 font-mono tabular-nums text-amber-400">
+                        <span className="ml-3 shrink-0 font-mono tabular-nums text-[var(--accent-amber-text)]">
                           {formatBytes(a.size_bytes)}
                         </span>
                       </div>

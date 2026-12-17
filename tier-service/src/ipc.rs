@@ -1,11 +1,12 @@
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use tier_core::journal::JournalDb;
 use tier_core::models::{
     DashboardStats, IpcRequest, IpcResponse, RamDiskConfig, ScanConfig, PIPE_NAME,
 };
 use tier_core::mover::{boost_file, check_symlink_privilege, restore_file};
-use tier_core::scanner::scan_directory;
+use tier_core::scanner::{scan_directory, validate_safe_path};
 use tokio::sync::{watch, Mutex};
 use tracing::{error, info, warn};
 
@@ -16,23 +17,39 @@ use crate::watcher::WatcherConfig;
 /// Shared state accessible by both the IPC server and background service hooks.
 pub struct ServiceState {
     pub journal: Arc<Mutex<JournalDb>>,
+    pub journal_path: PathBuf,
     pub watcher_config: Arc<Mutex<WatcherConfig>>,
     pub active_ramdisk: Arc<Mutex<Option<RamDiskConfig>>>,
     pub last_ramdisk_sync: Arc<Mutex<Option<u64>>>,
+    symlink_privilege_ok: OnceLock<bool>,
 }
 
 impl ServiceState {
     pub fn new(
         journal: Arc<Mutex<JournalDb>>,
+        journal_path: PathBuf,
         watcher_config: Arc<Mutex<WatcherConfig>>,
         active_ramdisk: Arc<Mutex<Option<RamDiskConfig>>>,
     ) -> Self {
         Self {
             journal,
+            journal_path,
             watcher_config,
             active_ramdisk,
             last_ramdisk_sync: Arc::new(Mutex::new(None)),
+            symlink_privilege_ok: OnceLock::new(),
         }
+    }
+
+    async fn cached_symlink_privilege(&self) -> bool {
+        if let Some(&cached) = self.symlink_privilege_ok.get() {
+            return cached;
+        }
+        let probed = tokio::task::spawn_blocking(check_symlink_privilege)
+            .await
+            .unwrap_or(false);
+        let _ = self.symlink_privilege_ok.set(probed);
+        probed
     }
 
     pub async fn handle_request(&self, req: IpcRequest) -> IpcResponse {
@@ -40,12 +57,12 @@ impl ServiceState {
             IpcRequest::Ping => IpcResponse::Pong,
 
             IpcRequest::CheckSymlinkPrivilege => {
-                IpcResponse::SymlinkPrivilege(check_symlink_privilege())
+                IpcResponse::SymlinkPrivilege(self.cached_symlink_privilege().await)
             }
 
             IpcRequest::GetDashboardStats => {
                 let watcher_cfg = self.watcher_config.lock().await.clone();
-                let symlink_ok = check_symlink_privilege();
+                let symlink_ok = self.cached_symlink_privilege().await;
                 let db = self.journal.lock().await;
                 let boosted = db.list_active_boosted().unwrap_or_default();
                 let ssd_used_bytes = db.total_boosted_bytes().unwrap_or(0);
@@ -62,19 +79,45 @@ impl ServiceState {
                 })
             }
 
-            IpcRequest::ScanDirectory { root, config } => match scan_directory(&root, &config) {
-                Ok(assets) => IpcResponse::ScanResult(assets),
-                Err(err) => err_response("SCAN_FAILED", err.to_string()),
-            },
+            IpcRequest::ScanDirectory { root, config } => {
+                if let Err(err) = validate_safe_path(&root) {
+                    return err_response("INVALID_PATH", err.to_string());
+                }
+                match tokio::task::spawn_blocking(move || scan_directory(&root, &config)).await {
+                    Ok(Ok(assets)) => IpcResponse::ScanResult(assets),
+                    Ok(Err(err)) => err_response("SCAN_FAILED", err.to_string()),
+                    Err(err) => err_response("SCAN_FAILED", format!("Task join error: {err}")),
+                }
+            }
 
             IpcRequest::BoostFile {
                 source_path,
                 target_path,
             } => {
-                let db = self.journal.lock().await;
-                match boost_file(&db, &source_path, &target_path) {
-                    Ok(entry) => IpcResponse::BoostResult(entry),
-                    Err(err) => err_response("BOOST_FAILED", err.to_string()),
+                if let Err(err) = validate_safe_path(&source_path).and_then(|_| validate_safe_path(&target_path)) {
+                    return err_response("INVALID_PATH", err.to_string());
+                }
+                let cache_dir = self.watcher_config.lock().await.ssd_cache_dir.clone();
+                if !is_path_inside_dir(&target_path, &cache_dir) {
+                    return err_response(
+                        "INVALID_TARGET_DIR",
+                        format!(
+                            "target_path {} must reside inside ssd_cache_dir {}",
+                            target_path.display(),
+                            cache_dir.display()
+                        ),
+                    );
+                }
+                let journal_path = self.journal_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let db = JournalDb::open(&journal_path)?;
+                    boost_file(&db, &source_path, &target_path)
+                })
+                .await
+                {
+                    Ok(Ok(entry)) => IpcResponse::BoostResult(entry),
+                    Ok(Err(err)) => err_response("BOOST_FAILED", err.to_string()),
+                    Err(err) => err_response("BOOST_FAILED", format!("Task join error: {err}")),
                 }
             }
 
@@ -82,76 +125,192 @@ impl ServiceState {
                 source_path,
                 target_path,
             } => {
-                let db = self.journal.lock().await;
-                match restore_file(&db, &source_path, &target_path) {
-                    Ok(entry) => IpcResponse::RestoreResult(entry),
-                    Err(err) => err_response("RESTORE_FAILED", err.to_string()),
+                if let Err(err) = validate_safe_path(&source_path).and_then(|_| validate_safe_path(&target_path)) {
+                    return err_response("INVALID_PATH", err.to_string());
+                }
+                let cache_dir = self.watcher_config.lock().await.ssd_cache_dir.clone();
+                if !is_path_inside_dir(&target_path, &cache_dir) {
+                    return err_response(
+                        "INVALID_TARGET_DIR",
+                        format!(
+                            "target_path {} must reside inside ssd_cache_dir {}",
+                            target_path.display(),
+                            cache_dir.display()
+                        ),
+                    );
+                }
+                let journal_path = self.journal_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let db = JournalDb::open(&journal_path)?;
+                    restore_file(&db, &source_path, &target_path)
+                })
+                .await
+                {
+                    Ok(Ok(entry)) => IpcResponse::RestoreResult(entry),
+                    Ok(Err(err)) => err_response("RESTORE_FAILED", err.to_string()),
+                    Err(err) => err_response("RESTORE_FAILED", format!("Task join error: {err}")),
                 }
             }
 
             IpcRequest::CompressFile { path, algo } => {
-                let scan_cfg = ScanConfig::default();
-                match compression::compress_path(&path, algo, &scan_cfg) {
-                    Ok(_) => IpcResponse::Compressed { path, algo },
-                    Err(err) => err_response("COMPRESSION_FAILED", err.to_string()),
+                if let Err(err) = validate_safe_path(&path) {
+                    return err_response("INVALID_PATH", err.to_string());
+                }
+                let path_for_task = path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let scan_cfg = ScanConfig::default();
+                    compression::compress_path(&path_for_task, algo, &scan_cfg)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => IpcResponse::Compressed { path, algo },
+                    Ok(Err(err)) => err_response("COMPRESSION_FAILED", err.to_string()),
+                    Err(err) => err_response("COMPRESSION_FAILED", format!("Task join error: {err}")),
                 }
             }
 
             IpcRequest::RecoverJournal => {
-                let db = self.journal.lock().await;
-                match db.recover_incomplete_transactions() {
-                    Ok(report) => IpcResponse::RecoveryReport(report),
-                    Err(err) => err_response("RECOVERY_FAILED", err.to_string()),
+                let journal_path = self.journal_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let db = JournalDb::open(&journal_path)?;
+                    db.recover_incomplete_transactions()
+                })
+                .await
+                {
+                    Ok(Ok(report)) => IpcResponse::RecoveryReport(report),
+                    Ok(Err(err)) => err_response("RECOVERY_FAILED", err.to_string()),
+                    Err(err) => err_response("RECOVERY_FAILED", format!("Task join error: {err}")),
                 }
             }
 
             IpcRequest::GetRamDiskStatus => {
                 let rd = self.active_ramdisk.lock().await.clone();
                 let last_sync = *self.last_ramdisk_sync.lock().await;
-                IpcResponse::RamDiskStatus(ramdisk::get_ramdisk_status(rd.as_ref(), last_sync))
+                match tokio::task::spawn_blocking(move || {
+                    ramdisk::get_ramdisk_status(rd.as_ref(), last_sync)
+                })
+                .await
+                {
+                    Ok(status) => IpcResponse::RamDiskStatus(status),
+                    Err(err) => {
+                        err_response("RAMDISK_STATUS_FAILED", format!("Task join error: {err}"))
+                    }
+                }
             }
 
-            IpcRequest::MountRamDisk(cfg) => match ramdisk::mount_ramdisk(&cfg) {
-                Ok(status) => {
-                    *self.active_ramdisk.lock().await = Some(cfg);
-                    *self.last_ramdisk_sync.lock().await = status.last_synced_at;
-                    IpcResponse::RamDiskStatus(status)
+            IpcRequest::MountRamDisk(cfg) => {
+                if let Err(err) = validate_safe_path(&cfg.mount_point)
+                    .and_then(|_| validate_safe_path(&cfg.backup_dir))
+                    .and_then(|_| validate_safe_path(&cfg.target_shader_dir))
+                {
+                    return err_response("INVALID_PATH", err.to_string());
                 }
-                Err(err) => err_response("RAMDISK_MOUNT_FAILED", err.to_string()),
-            },
+                let cfg_clone = cfg.clone();
+                match tokio::task::spawn_blocking(move || ramdisk::mount_ramdisk(&cfg_clone)).await {
+                    Ok(Ok(status)) => {
+                        *self.active_ramdisk.lock().await = Some(cfg);
+                        *self.last_ramdisk_sync.lock().await = status.last_synced_at;
+                        IpcResponse::RamDiskStatus(status)
+                    }
+                    Ok(Err(err)) => err_response("RAMDISK_MOUNT_FAILED", err.to_string()),
+                    Err(err) => {
+                        err_response("RAMDISK_MOUNT_FAILED", format!("Task join error: {err}"))
+                    }
+                }
+            }
 
             IpcRequest::UnmountRamDisk {
                 mount_point,
                 backup_dir,
             } => {
-                match ramdisk::unmount_ramdisk(&mount_point, backup_dir.as_deref(), false) {
-                    Ok(status) => {
+                if let Err(err) = validate_safe_path(&mount_point) {
+                    return err_response("INVALID_PATH", err.to_string());
+                }
+                if let Some(ref bd) = backup_dir {
+                    if let Err(err) = validate_safe_path(bd) {
+                        return err_response("INVALID_PATH", err.to_string());
+                    }
+                }
+                match tokio::task::spawn_blocking(move || {
+                    ramdisk::unmount_ramdisk(&mount_point, backup_dir.as_deref(), false)
+                })
+                .await
+                {
+                    Ok(Ok(status)) => {
                         *self.active_ramdisk.lock().await = None;
                         if status.last_synced_at.is_some() {
                             *self.last_ramdisk_sync.lock().await = status.last_synced_at;
                         }
                         IpcResponse::RamDiskStatus(status)
                     }
-                    Err(err) => err_response("RAMDISK_UNMOUNT_FAILED", err.to_string()),
+                    Ok(Err(err)) => err_response("RAMDISK_UNMOUNT_FAILED", err.to_string()),
+                    Err(err) => {
+                        err_response("RAMDISK_UNMOUNT_FAILED", format!("Task join error: {err}"))
+                    }
                 }
             }
 
             IpcRequest::SyncRamDisk {
                 mount_point,
                 backup_dir,
-            } => match ramdisk::sync_ramdisk(&mount_point, &backup_dir) {
-                Ok((_, synced_at)) => {
-                    *self.last_ramdisk_sync.lock().await = Some(synced_at);
-                    let rd = self.active_ramdisk.lock().await.clone();
-                    IpcResponse::RamDiskStatus(ramdisk::get_ramdisk_status(
-                        rd.as_ref(),
-                        Some(synced_at),
-                    ))
+            } => {
+                if let Err(err) = validate_safe_path(&mount_point).and_then(|_| validate_safe_path(&backup_dir)) {
+                    return err_response("INVALID_PATH", err.to_string());
                 }
-                Err(err) => err_response("RAMDISK_SYNC_FAILED", err.to_string()),
-            },
+                let active_guard = self.active_ramdisk.lock().await.clone();
+                if let Some(ref active) = active_guard {
+                    if !active
+                        .mount_point
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&mount_point.to_string_lossy())
+                    {
+                        return err_response(
+                            "INVALID_RAMDISK_MOUNT",
+                            "mount_point does not match active mounted RAMDisk".to_string(),
+                        );
+                    }
+                }
+                match tokio::task::spawn_blocking(move || {
+                    ramdisk::sync_ramdisk(&mount_point, &backup_dir)
+                })
+                .await
+                {
+                    Ok(Ok((_, synced_at))) => {
+                        *self.last_ramdisk_sync.lock().await = Some(synced_at);
+                        let rd = self.active_ramdisk.lock().await.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            ramdisk::get_ramdisk_status(rd.as_ref(), Some(synced_at))
+                        })
+                        .await
+                        {
+                            Ok(status) => IpcResponse::RamDiskStatus(status),
+                            Err(err) => err_response(
+                                "RAMDISK_SYNC_FAILED",
+                                format!("Task join error: {err}"),
+                            ),
+                        }
+                    }
+                    Ok(Err(err)) => err_response("RAMDISK_SYNC_FAILED", err.to_string()),
+                    Err(err) => {
+                        err_response("RAMDISK_SYNC_FAILED", format!("Task join error: {err}"))
+                    }
+                }
+            }
         }
     }
+}
+
+fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+    let p = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let d = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if d.is_empty() {
+        return false;
+    }
+    p == d || p.starts_with(&format!("{d}\\"))
 }
 
 fn err_response(code: &str, message: String) -> IpcResponse {
@@ -202,8 +361,17 @@ pub async fn run_ipc_server(
 
                     loop {
                         line.clear();
-                        match buf_reader.read_line(&mut line).await {
+                        let read_res = {
+                            use tokio::io::AsyncReadExt;
+                            let mut limited = (&mut buf_reader).take(1024 * 1024);
+                            limited.read_line(&mut line).await
+                        };
+                        match read_res {
                             Ok(0) => break, // EOF
+                            Ok(n) if n >= 1024 * 1024 && !line.ends_with('\n') => {
+                                warn!("IPC request exceeded 1 MiB limit; closing connection");
+                                break;
+                            }
                             Ok(_) => {
                                 let trimmed = line.trim();
                                 if trimmed.is_empty() {

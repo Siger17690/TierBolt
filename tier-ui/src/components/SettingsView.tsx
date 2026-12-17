@@ -156,6 +156,9 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
           </div>
           <button
             type="button"
+            role="switch"
+            aria-checked={draft.autoBoostOnExit}
+            aria-label="Auto-copy HDD games to SSD Cache on exit"
             onClick={() => setDraft({ ...draft, autoBoostOnExit: !draft.autoBoostOnExit })}
             className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
               draft.autoBoostOnExit ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
@@ -192,6 +195,9 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
             <span className="text-xs text-[var(--text-muted)]">hrs</span>
             <button
               type="button"
+              role="switch"
+              aria-checked={draft.autoWatcherEnabled}
+              aria-label="Enable auto-watcher"
               onClick={() => setDraft({ ...draft, autoWatcherEnabled: !draft.autoWatcherEnabled })}
               className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
                 draft.autoWatcherEnabled ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
@@ -279,6 +285,9 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
 
           <button
             type="button"
+            role="switch"
+            aria-checked={draft.aiEnabled}
+            aria-label="Enable optional AI assistant"
             onClick={() => setDraft({ ...draft, aiEnabled: !draft.aiEnabled })}
             className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
               draft.aiEnabled ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
@@ -307,6 +316,7 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
             <button
               type="button"
               onClick={() => setShowKey(!showKey)}
+              aria-label={showKey ? 'Hide API key' : 'Show API key'}
               className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
             >
               {showKey ? (

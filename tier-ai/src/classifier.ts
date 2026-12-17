@@ -184,8 +184,27 @@ export async function classifyProjectAssets(
       AssetClassificationResult,
       'source'
     >;
+    const blockedExts = new Set([
+      '.exe', '.dll', '.sys', '.bat', '.cmd', '.ps1',
+      '.ini', '.cfg', '.json', '.xml', '.manifest',
+    ]);
+    const safeExcludeDirs = Array.from(
+      new Set([
+        ...STATIC_PROTECTED_DIRS,
+        ...(Array.isArray(parsed.excludeDirs) ? parsed.excludeDirs : []),
+      ]),
+    );
+    const safeBoostExtensions = (
+      Array.isArray(parsed.boostExtensions) ? parsed.boostExtensions : []
+    )
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.startsWith('.') && !blockedExts.has(e));
+
     return {
       ...parsed,
+      excludeDirs: safeExcludeDirs,
+      boostExtensions:
+        safeBoostExtensions.length > 0 ? safeBoostExtensions : ['.pak', '.ucas', '.mp4'],
       source: 'gemini',
     };
   } catch {

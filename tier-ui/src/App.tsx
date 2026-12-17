@@ -232,13 +232,26 @@ export default function App() {
 
   useEffect(() => {
     if (!backend.isTauri()) return;
+    let cancelled = false;
     const unlisteners: Array<() => void> = [];
-    void listen<TransferProgress>('transfer-progress', (event) => {
-      setTransferProgress(event.payload);
-    }).then((fn) => unlisteners.push(fn));
 
-    void listen<GameActivityEvent>('game-activity', (event) => {
-      const { project_id, status, last_played_at } = event.payload;
+    const register = <T,>(eventName: string, handler: (payload: T) => void) => {
+      void listen<T>(eventName, (event) => {
+        if (!cancelled) handler(event.payload);
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisteners.push(fn);
+        }
+      });
+    };
+
+    register<TransferProgress>('transfer-progress', (payload) => {
+      setTransferProgress(payload);
+    });
+
+    register<GameActivityEvent>('game-activity', ({ project_id, status, last_played_at }) => {
       setProjects((prev) =>
         prev.map((p) =>
           p.id === project_id
@@ -251,20 +264,19 @@ export default function App() {
             : p,
         ),
       );
-    }).then((fn) => unlisteners.push(fn));
+    });
 
-    void listen<PostGameNotification>('post-game-notification', (event) => {
-      setPostGameNotice(event.payload);
+    register<PostGameNotification>('post-game-notification', (payload) => {
+      setPostGameNotice(payload);
       handleAppendActivity({
         action: 'copy_ssd',
-        title: `Auto-copy to SSD Cache · ${event.payload.project_name}`,
-        detail: `${formatBytes(event.payload.copied_bytes)} / ${formatBytes(event.payload.total_candidate_bytes)} (${event.payload.coverage_pct.toFixed(0)}%)`,
+        title: `Auto-copy to SSD Cache · ${payload.project_name}`,
+        detail: `${formatBytes(payload.copied_bytes)} / ${formatBytes(payload.total_candidate_bytes)} (${payload.coverage_pct.toFixed(0)}%)`,
       });
       void refreshAll();
-    }).then((fn) => unlisteners.push(fn));
+    });
 
-    void listen<GameAutoAddedEvent>('game-auto-added', (event) => {
-      const payload = event.payload;
+    register<GameAutoAddedEvent>('game-auto-added', (payload) => {
       const newProj: ProjectItem = {
         id: payload.id,
         name: payload.name,
@@ -291,9 +303,10 @@ export default function App() {
         title: `Auto-detected HDD game · ${payload.name}`,
         detail: `${payload.root_path} (${payload.asset_count} assets · ${formatBytes(payload.total_size_bytes)})`,
       });
-    }).then((fn) => unlisteners.push(fn));
+    });
 
     return () => {
+      cancelled = true;
       for (const fn of unlisteners) fn();
     };
   }, [refreshAll, handleAppendActivity]);
@@ -404,9 +417,9 @@ export default function App() {
   const isByokActive = settings.aiEnabled && Boolean(settings.geminiApiKey);
 
   return (
-    <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Sidebar */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4">
+      <aside className="flex h-screen w-64 shrink-0 flex-col overflow-y-auto border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-4">
         <div className="flex items-center gap-3 px-2 py-2">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--accent-amber-text)]">
             <Zap className="h-4 w-4" strokeWidth={1.5} />
@@ -521,6 +534,7 @@ export default function App() {
                 )}
                 <button
                   onClick={() => setPostGameNotice(null)}
+                  aria-label="Dismiss post-game notice"
                   className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-4 w-4" strokeWidth={1.5} />
@@ -537,6 +551,7 @@ export default function App() {
               </div>
               <button
                 onClick={() => setErrorMessage(null)}
+                aria-label="Dismiss error message"
                 className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4 w-4" strokeWidth={1.5} />

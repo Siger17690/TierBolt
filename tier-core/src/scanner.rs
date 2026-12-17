@@ -28,6 +28,48 @@ fn is_blacklisted_dir_name(dir_name: &str, config: &ScanConfig) -> bool {
         .any(|blocked| blocked.eq_ignore_ascii_case(dir_name))
 }
 
+/// Validates that a user/IPC-supplied path is safe for TierBolt operations:
+/// - Non-empty
+/// - No `..` parent traversal
+/// - No UNC (`\\server\share`) or verbatim (`\\?\`) prefixes
+/// - Not targeting Windows OS system directories (`\Windows`, `\System32`, `\SysWOW64`, `\ProgramData\Microsoft`)
+pub fn validate_safe_path(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(CoreError::InvalidState("path cannot be empty".to_string()));
+    }
+    if raw.starts_with(r"\\") {
+        return Err(CoreError::InvalidState(format!(
+            "UNC and verbatim paths are not allowed: {}",
+            path.display()
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CoreError::InvalidState(format!(
+                "parent traversal ('..') is not allowed: {}",
+                path.display()
+            )));
+        }
+    }
+    let normalized = raw.replace('/', "\\").to_ascii_lowercase();
+    for forbidden in [
+        "\\windows\\",
+        "\\system32\\",
+        "\\syswow64\\",
+        "\\programdata\\microsoft\\",
+    ] {
+        if normalized.contains(forbidden)
+            || normalized.ends_with("\\windows")
+            || normalized.ends_with("\\system32")
+            || normalized.ends_with("\\syswow64")
+        {
+            return Err(CoreError::Blacklisted(path.to_path_buf()));
+        }
+    }
+    Ok(())
+}
+
 /// Returns `true` if `path` is strictly excluded by `config.blacklist_dirs` or `config.blacklist_extensions`.
 ///
 /// Blacklisted paths must NEVER be moved, symlinked, or compressed.
@@ -277,5 +319,16 @@ mod tests {
         let missing = PathBuf::from("C:/this_path_should_not_exist_tierbolt_test_99999");
         let err = scan_directory(&missing, &ScanConfig::default()).unwrap_err();
         assert!(matches!(err, CoreError::NotFound(_)));
+    }
+
+    #[test]
+    fn validate_safe_path_rejects_traversal_unc_and_system_dirs() {
+        assert!(validate_safe_path(Path::new(r"Z:\SteamLibrary\steamapps\common\Game")).is_ok());
+        assert!(validate_safe_path(Path::new("")).is_err());
+        assert!(validate_safe_path(Path::new(r"Z:\Games\..\Windows")).is_err());
+        assert!(validate_safe_path(Path::new(r"\\server\share\game")).is_err());
+        assert!(validate_safe_path(Path::new(r"\\?\C:\Games\Game")).is_err());
+        assert!(validate_safe_path(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
+        assert!(validate_safe_path(Path::new(r"C:\Windows")).is_err());
     }
 }

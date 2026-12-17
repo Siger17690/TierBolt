@@ -14,6 +14,7 @@ const DEFAULT_MAX_PAYLOAD_CHARS = 12_000;
  */
 export function maskUserInPath(inputPath: string): string {
   return inputPath
+    .replace(/(\\\\\?\\[A-Za-z]:\\Users\\)([^\\]+)/gi, '$1***')
     .replace(/([A-Za-z]:\\Users\\)([^\\]+)/gi, '$1***')
     .replace(/([A-Za-z]:\/Users\/)([^/]+)/gi, '$1***')
     .replace(/(\/Users\/)([^/]+)/g, '$1***')

@@ -44,6 +44,33 @@ fn create_file_symlink(link: &Path, target: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
+/// Atomically replaces `dst` with `src` using `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+/// so there is never a window where `dst` is missing on disk.
+#[cfg(windows)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w = HSTRING::from(src.as_os_str());
+    let dst_w = HSTRING::from(dst.as_os_str());
+    // SAFETY: `src_w` and `dst_w` are valid null-terminated UTF-16 strings for the call duration.
+    unsafe {
+        MoveFileExW(
+            &src_w,
+            &dst_w,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 /// Checks whether the current process has permission to create NTFS symbolic links
 /// (either via `SeCreateSymbolicLinkPrivilege` or Windows Developer Mode).
 pub fn check_symlink_privilege() -> bool {
@@ -148,10 +175,19 @@ pub fn boost_file(journal: &JournalDb, src: &Path, dst: &Path) -> Result<Journal
     if is_blacklisted(src, &ScanConfig::default()) {
         return Err(CoreError::Blacklisted(src.to_path_buf()));
     }
-    if !src.exists() {
-        return Err(CoreError::NotFound(format!(
-            "source file does not exist: {}",
+    let src_meta = fs::symlink_metadata(src).map_err(|_| {
+        CoreError::NotFound(format!("source file does not exist: {}", src.display()))
+    })?;
+    if src_meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidState(format!(
+            "source file is already a symbolic link: {}",
             src.display()
+        )));
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(CoreError::InvalidState(format!(
+            "target cache path already exists: {}",
+            dst.display()
         )));
     }
 
@@ -305,13 +341,8 @@ pub fn restore_file(journal: &JournalDb, src: &Path, dst: &Path) -> Result<Journ
     journal.update_state(&entry.tx_id, JournalState::Verified, Some(&ssd_hash))?;
     entry.blake3_hash = Some(ssd_hash);
 
-    // 4. Remove symlink on HDD (if present) and rename .tier_restore -> src
-    if let Ok(meta) = fs::symlink_metadata(src) {
-        if meta.file_type().is_symlink() {
-            fs::remove_file(src)?;
-        }
-    }
-    fs::rename(&restore_tmp, src)?;
+    // 4. Atomically replace `src` (symlink or file) with `.tier_restore`
+    replace_file_atomically(&restore_tmp, src)?;
 
     // 5. Reclaim SSD cache file and mark COMPLETED
     fs::remove_file(dst)?;
@@ -320,4 +351,93 @@ pub fn restore_file(journal: &JournalDb, src: &Path, dst: &Path) -> Result<Journ
 
     entry.state = JournalState::Completed;
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    static MOVER_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let id = MOVER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tierbolt_mover_{}_{}_{}",
+                prefix,
+                std::process::id(),
+                id
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_bytes(path: &Path, data: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        let mut f = File::create(path).expect("create file");
+        f.write_all(data).expect("write bytes");
+    }
+
+    #[test]
+    fn boost_rejects_existing_target_file() {
+        let temp = TempDirGuard::new("existing_target");
+        let db = JournalDb::open(temp.path.join("journal.db")).expect("open db");
+        let src = temp.path.join("hdd/pak0.pak");
+        let dst = temp.path.join("ssd/pak0.pak");
+        write_bytes(&src, b"hdd-data");
+        write_bytes(&dst, b"existing-ssd-data");
+
+        let err = boost_file(&db, &src, &dst).expect_err("should reject existing target");
+        assert!(matches!(err, CoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn boost_and_restore_roundtrip_and_reject_reboost() {
+        if !check_symlink_privilege() {
+            return;
+        }
+        let temp = TempDirGuard::new("roundtrip");
+        let db = JournalDb::open(temp.path.join("journal.db")).expect("open db");
+        let src = temp.path.join("hdd/pakchunk0.pak");
+        let dst = temp.path.join("ssd/pakchunk0.pak");
+        let payload = b"tierbolt-blake3-verified-asset-payload";
+        write_bytes(&src, payload);
+
+        let boosted = boost_file(&db, &src, &dst).expect("boost");
+        assert_eq!(boosted.state, JournalState::Completed);
+        assert!(fs::symlink_metadata(&src)
+            .expect("meta")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&src).expect("read through symlink"), payload);
+
+        // Re-boosting a symlink must be rejected
+        let reboost_dst = temp.path.join("ssd/pakchunk0_dup.pak");
+        let err = boost_file(&db, &src, &reboost_dst).expect_err("should reject symlink source");
+        assert!(matches!(err, CoreError::InvalidState(_)));
+
+        // Restore must atomically replace symlink with real file and delete SSD copy
+        let restored = restore_file(&db, &src, &dst).expect("restore");
+        assert_eq!(restored.state, JournalState::Completed);
+        assert!(!fs::symlink_metadata(&src)
+            .expect("meta after restore")
+            .file_type()
+            .is_symlink());
+        assert!(!dst.exists());
+        assert_eq!(fs::read(&src).expect("read restored"), payload);
+    }
 }

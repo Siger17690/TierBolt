@@ -601,6 +601,9 @@ export const backend = {
   },
 
   async getRecoveryStatus(): Promise<RecoveryStatus> {
+    if (isTauriRuntime()) {
+      return invoke<RecoveryStatus>('get_recovery_status');
+    }
     return {
       status: 'clean',
       incomplete_found: 0,
@@ -749,6 +752,7 @@ export const backend = {
       projects: payload,
       ignoredRoots: loadIgnoredRoots(),
       autoBoostOnExit: settings.autoBoostOnExit ?? true,
+      autoWatcherEnabled: settings.autoWatcherEnabled ?? true,
       ssdCacheDir: settings.ssdCachePath,
       ssdQuotaBytes: Math.round(settings.maxQuotaGb * GB),
       lruCooldownHours: settings.lruCooldownHours,
