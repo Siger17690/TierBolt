@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -126,6 +127,26 @@ impl Default for SharedWatcherConfig {
 pub struct AppState {
     pub watcher_config: Arc<Mutex<SharedWatcherConfig>>,
     pub active_project_ops: Arc<Mutex<HashSet<String>>>,
+    pub any_game_running: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrewarmResult {
+    pub files_warmed: usize,
+    pub bytes_warmed: u64,
+    pub available_ram_before_bytes: u64,
+    pub ram_budget_bytes: u64,
+    pub skipped_due_to_ram_limit: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShaderCacheEntry {
+    pub name: String,
+    pub path: String,
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub drive_letter: String,
+    pub on_ssd: bool,
 }
 
 fn normalize_project_op_key(project_root: &str) -> String {
@@ -1370,6 +1391,146 @@ fn save_ui_state(filename: String, content: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn prewarm_project_to_ram(
+    project_root: String,
+    config: Option<ScanConfig>,
+) -> Result<PrewarmResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let root_path = PathBuf::from(&project_root);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        let cfg = config.unwrap_or_default();
+
+        let sys = System::new_with_specifics(
+            RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+        );
+        let total_ram = sys.total_memory();
+        let avail_ram = sys.available_memory();
+
+        // Reserve at least 6 GB or 25% of total RAM for Windows and the game itself.
+        let reserve = (6 * 1024 * 1024 * 1024u64).max(total_ram / 4);
+        let max_cap = 8 * 1024 * 1024 * 1024u64;
+        let budget = avail_ram.saturating_sub(reserve).min(max_cap);
+        if budget < 256 * 1024 * 1024 {
+            return Err(format!(
+                "Available RAM ({:.1} GB) is too low for safe pre-warming (reserving {:.1} GB for Windows/game)",
+                avail_ram as f64 / (1024.0 * 1024.0 * 1024.0),
+                reserve as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+
+        let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
+        let mut files_warmed = 0usize;
+        let mut bytes_warmed = 0u64;
+        let mut skipped_due_to_ram_limit = false;
+        let mut buf = vec![0u8; 1024 * 1024];
+
+        for asset in assets {
+            if bytes_warmed.saturating_add(asset.size_bytes) > budget {
+                skipped_due_to_ram_limit = true;
+                continue;
+            }
+            if let Ok(mut f) = std::fs::File::open(&asset.path) {
+                while let Ok(n) = f.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_warmed = bytes_warmed.saturating_add(n as u64);
+                }
+                files_warmed += 1;
+            }
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "prewarm_project_to_ram '{}': files={} bytes={} avail_ram={} budget={}",
+                project_root, files_warmed, bytes_warmed, avail_ram, budget
+            ),
+        );
+
+        Ok(PrewarmResult {
+            files_warmed,
+            bytes_warmed,
+            available_ram_before_bytes: avail_ram,
+            ram_budget_bytes: budget,
+            skipped_due_to_ram_limit,
+        })
+    })
+    .await
+    .map_err(|e| format!("prewarm task failed: {e}"))?
+}
+
+fn shallow_dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for s in sub.flatten() {
+                        if let Ok(smeta) = s.metadata() {
+                            if smeta.is_file() {
+                                total = total.saturating_add(smeta.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+#[tauri::command]
+fn get_shader_cache_health() -> Vec<ShaderCacheEntry> {
+    let local_app = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+
+    let disks = Disks::new_with_refreshed_list();
+    let candidates = [
+        ("NVIDIA DXCache", local_app.join("NVIDIA").join("DXCache")),
+        ("NVIDIA GLCache", local_app.join("NVIDIA").join("GLCache")),
+        ("AMD DxCache", local_app.join("AMD").join("DxCache")),
+        ("DirectX Shader Cache", local_app.join("D3DSCache")),
+    ];
+
+    candidates
+        .into_iter()
+        .map(|(name, path)| {
+            let exists = path.is_dir();
+            let size_bytes = if exists { shallow_dir_size(&path) } else { 0 };
+            let path_str = path.to_string_lossy().to_string();
+            let drive_letter = path_str.chars().take(2).collect::<String>().to_uppercase();
+            let on_ssd = disks
+                .list()
+                .iter()
+                .find(|d| {
+                    d.mount_point()
+                        .to_string_lossy()
+                        .to_uppercase()
+                        .starts_with(&drive_letter)
+                })
+                .map(|d| matches!(d.kind(), DiskKind::SSD))
+                .unwrap_or(true);
+            ShaderCacheEntry {
+                name: name.to_string(),
+                path: path_str,
+                exists,
+                size_bytes,
+                drive_letter,
+                on_ssd,
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
 fn open_log_folder() -> Result<String, String> {
     let path = log_file_path();
     if let Some(dir) = path.parent() {
@@ -1567,6 +1728,7 @@ fn spawn_in_app_watcher(
     app: tauri::AppHandle,
     watcher_config: Arc<Mutex<SharedWatcherConfig>>,
     active_project_ops: Arc<Mutex<HashSet<String>>>,
+    any_game_running: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         append_log("INFO", "In-app process watcher started (3s poll)");
@@ -1671,6 +1833,7 @@ fn spawn_in_app_watcher(
             }
 
             let now = now_epoch_secs();
+            any_game_running.store(!running_now.is_empty(), Ordering::Relaxed);
 
             for (info, asset_count) in newly_detected {
                 append_log(
@@ -1746,9 +1909,25 @@ fn spawn_in_app_watcher(
                             cfg_snapshot.ssd_cache_dir.to_string_lossy().to_string();
                         let ssd_quota_bytes = cfg_snapshot.ssd_quota_bytes;
                         let proj_id_clone = proj_id.clone();
+                        let any_game_running_clone = Arc::clone(&any_game_running);
 
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_secs(10));
+                            // Game Mode Auto-Pause: defer heavy SSD copy while another game is actively playing
+                            let mut paused_logged = false;
+                            while any_game_running_clone.load(Ordering::Relaxed) {
+                                if !paused_logged {
+                                    append_log(
+                                        "INFO",
+                                        &format!(
+                                            "Game Mode Auto-Pause: deferring auto-copy for {} while another game is running",
+                                            proj.name
+                                        ),
+                                    );
+                                    paused_logged = true;
+                                }
+                                std::thread::sleep(Duration::from_secs(5));
+                            }
                             // Re-check after 10s in case a launcher restarted into the main game exe
                             let mut check_sys = System::new();
                             check_sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -1886,6 +2065,7 @@ pub fn run() {
                 app.handle().clone(),
                 state.watcher_config.clone(),
                 state.active_project_ops.clone(),
+                state.any_game_running.clone(),
             );
             Ok(())
         })
@@ -1901,6 +2081,8 @@ pub fn run() {
             boost_project,
             restore_project,
             compress_project,
+            prewarm_project_to_ram,
+            get_shader_cache_health,
             validate_cache_integrity,
             sync_watcher_state,
             open_log_folder,

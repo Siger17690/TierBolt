@@ -181,6 +181,10 @@ impl Default for ScanConfig {
                 ".pck".into(),
                 ".obb".into(),
                 ".bundle".into(),
+                ".assets".into(),
+                ".unity3d".into(),
+                ".resource".into(),
+                ".dat".into(),
                 // Video Editing Media
                 ".mp4".into(),
                 ".mov".into(),

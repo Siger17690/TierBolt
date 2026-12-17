@@ -41,6 +41,7 @@ export interface ProjectItem {
   boost_coverage_pct?: number;
   cache_status?: 'healthy' | 'patched' | 'broken' | 'modified';
   is_playing?: boolean;
+  min_file_size_mb?: number;
   exe_name?: string | null;
   category?: 'game' | 'video';
   detected_engine?: string;
@@ -140,6 +141,23 @@ export interface PostGameNotification {
   needs_more_quota: boolean;
   recommended_quota_gb: number;
   stopped_by_free_space: boolean;
+}
+
+export interface PrewarmResult {
+  files_warmed: number;
+  bytes_warmed: number;
+  available_ram_before_bytes: number;
+  ram_budget_bytes: number;
+  skipped_due_to_ram_limit: boolean;
+}
+
+export interface ShaderCacheEntry {
+  name: string;
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  drive_letter: string;
+  on_ssd: boolean;
 }
 
 export type ActivityActionType =
@@ -298,6 +316,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   whitelistExtensions: [
     '.pak', '.vpk', '.archive', '.ucas', '.utoc', '.cas',
     '.ba2', '.bsa', '.big', '.pck', '.obb', '.bundle',
+    '.assets', '.unity3d', '.resource', '.dat',
     '.mp4', '.mov', '.mkv', '.mxf', '.braw', '.r3d', '.wav', '.avi',
   ],
   blacklistExtensions: [
@@ -483,9 +502,9 @@ function saveMockProjects(projects: ProjectItem[]): void {
 
 // --- Unified Backend API ---
 
-function buildScanConfig(settings: AppSettings) {
+function buildScanConfig(settings: AppSettings, minSizeMbOverride?: number) {
   return {
-    min_size_bytes: settings.minFileSizeMb * 1024 * 1024,
+    min_size_bytes: (minSizeMbOverride ?? settings.minFileSizeMb) * 1024 * 1024,
     whitelist_extensions: settings.whitelistExtensions,
     blacklist_extensions: settings.blacklistExtensions,
     blacklist_dirs: settings.blacklistDirs,
@@ -776,6 +795,80 @@ export const backend = {
     return updated;
   },
 
+  async updateProjectThreshold(projectId: string, minFileSizeMb: number): Promise<ProjectItem[]> {
+    const projects = loadMockProjects();
+    const target = projects.find((p) => p.id === projectId);
+    let nextCount = target?.asset_count ?? 0;
+    let nextTotal = target?.total_size_bytes ?? 0;
+    if (target && isTauriRuntime()) {
+      const settings = loadSettings();
+      const assets = await invoke<ScannedAsset[]>('scan_folder', {
+        root: target.root_path,
+        config: buildScanConfig(settings, minFileSizeMb),
+      });
+      nextCount = assets.length;
+      nextTotal = assets.reduce((acc, a) => acc + a.size_bytes, 0);
+    }
+    const updated = projects.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            min_file_size_mb: minFileSizeMb,
+            asset_count: nextCount,
+            total_size_bytes: nextTotal,
+          }
+        : p,
+    );
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async prewarmProjectToRam(projectId: string): Promise<PrewarmResult> {
+    const target = loadMockProjects().find((p) => p.id === projectId);
+    if (!target) {
+      throw new Error('Project not found');
+    }
+    if (isTauriRuntime()) {
+      const settings = loadSettings();
+      return invoke<PrewarmResult>('prewarm_project_to_ram', {
+        projectRoot: target.root_path,
+        config: buildScanConfig(settings, target.min_file_size_mb),
+      });
+    }
+    await new Promise((r) => setTimeout(r, 450));
+    return {
+      files_warmed: target.asset_count,
+      bytes_warmed: Math.min(target.total_size_bytes, 4 * GB),
+      available_ram_before_bytes: 18 * GB,
+      ram_budget_bytes: 8 * GB,
+      skipped_due_to_ram_limit: false,
+    };
+  },
+
+  async getShaderCacheHealth(): Promise<ShaderCacheEntry[]> {
+    if (isTauriRuntime()) {
+      return invoke<ShaderCacheEntry[]>('get_shader_cache_health');
+    }
+    return [
+      {
+        name: 'NVIDIA DXCache',
+        path: 'C:\\Users\\demo\\AppData\\Local\\NVIDIA\\DXCache',
+        exists: true,
+        size_bytes: 680 * 1024 * 1024,
+        drive_letter: 'C:',
+        on_ssd: true,
+      },
+      {
+        name: 'DirectX Shader Cache',
+        path: 'C:\\Users\\demo\\AppData\\Local\\D3DSCache',
+        exists: true,
+        size_bytes: 120 * 1024 * 1024,
+        drive_letter: 'C:',
+        on_ssd: true,
+      },
+    ];
+  },
+
   async validateCacheIntegrity(): Promise<CacheValidationReport> {
     if (isTauriRuntime()) {
       return invoke<CacheValidationReport>('validate_cache_integrity');
@@ -848,7 +941,7 @@ export const backend = {
       const res = await invoke<BoostProjectResult>('boost_project', {
         projectRoot: target.root_path,
         ssdCacheRoot: settings.ssdCachePath,
-        config: buildScanConfig(settings),
+        config: buildScanConfig(settings, target.min_file_size_mb),
         quotaBytes: Math.round(settings.maxQuotaGb * GB),
       });
       boostBytes = res.copied_bytes;
@@ -885,7 +978,7 @@ export const backend = {
       await invoke('restore_project', {
         projectRoot: target.root_path,
         ssdCacheRoot: settings.ssdCachePath,
-        config: buildScanConfig(settings),
+        config: buildScanConfig(settings, target.min_file_size_mb),
       });
     } else {
       await new Promise((r) => setTimeout(r, 550));
@@ -916,7 +1009,7 @@ export const backend = {
       await invoke('compress_project', {
         projectRoot: target.root_path,
         algo,
-        config: buildScanConfig(settings),
+        config: buildScanConfig(settings, target.min_file_size_mb),
       });
     } else {
       await new Promise((r) => setTimeout(r, 450));

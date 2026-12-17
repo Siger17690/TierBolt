@@ -35,6 +35,7 @@ import {
   type RamDiskStatus,
   type RecoveryStatus,
   type RuntimeInfo,
+  type ShaderCacheEntry,
   type StorageDriveInfo,
   type ThemeMode,
   type TransferProgress,
@@ -107,6 +108,7 @@ export default function App() {
   const [recovery, setRecovery] = useState<RecoveryStatus | null>(initialCache.recovery);
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(initialCache.runtimeInfo);
   const [drives, setDrives] = useState<StorageDriveInfo[]>(initialCache.drives);
+  const [shaderCache, setShaderCache] = useState<ShaderCacheEntry[]>([]);
   const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
   const [transferProgress, setTransferProgress] = useState<TransferProgress | null>(null);
   const [postGameNotice, setPostGameNotice] = useState<PostGameNotification | null>(null);
@@ -167,7 +169,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [nextStats, nextProjects, nextRam, nextRecovery, nextRuntime, nextDrives] =
+      const [nextStats, nextProjects, nextRam, nextRecovery, nextRuntime, nextDrives, nextShaders] =
         await Promise.all([
           backend.getDashboardStats(),
           backend.getProjects(),
@@ -175,6 +177,7 @@ export default function App() {
           backend.getRecoveryStatus(),
           backend.getRuntimeInfo(),
           backend.getStorageDrives(),
+          backend.getShaderCacheHealth(),
         ]);
       setStats(nextStats);
       setProjects(nextProjects);
@@ -182,6 +185,7 @@ export default function App() {
       setRecovery(nextRecovery);
       setRuntimeInfo(nextRuntime);
       setDrives(nextDrives);
+      setShaderCache(nextShaders);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     }
@@ -190,18 +194,20 @@ export default function App() {
   const refreshForTab = useCallback(async (tab: TabId) => {
     try {
       if (tab === 'dashboard') {
-        const [nextStats, nextProjects, nextRecovery, nextRuntime, nextDrives] = await Promise.all([
+        const [nextStats, nextProjects, nextRecovery, nextRuntime, nextDrives, nextShaders] = await Promise.all([
           backend.getDashboardStats(),
           backend.getProjects(),
           backend.getRecoveryStatus(),
           backend.getRuntimeInfo(),
           backend.getStorageDrives(),
+          backend.getShaderCacheHealth(),
         ]);
         setStats(nextStats);
         setProjects(nextProjects);
         setRecovery(nextRecovery);
         setRuntimeInfo(nextRuntime);
         setDrives(nextDrives);
+        setShaderCache(nextShaders);
       } else if (tab === 'library') {
         const [nextProjects, nextRuntime] = await Promise.all([
           backend.getProjects(),
@@ -426,6 +432,39 @@ export default function App() {
     setProjects(updated);
   };
 
+  const handleUpdateProjectThreshold = async (id: string, minFileSizeMb: number) => {
+    setBusyProjectId(id);
+    setErrorMessage(null);
+    try {
+      const updated = await backend.updateProjectThreshold(id, minFileSizeMb);
+      setProjects(updated);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProjectId(null);
+    }
+  };
+
+  const handlePrewarmProject = async (id: string) => {
+    setBusyProjectId(id);
+    setErrorMessage(null);
+    try {
+      const res = await backend.prewarmProjectToRam(id);
+      const proj = projects.find((p) => p.id === id);
+      handleAppendActivity({
+        action: 'copy_ssd',
+        title: `Pre-warm to RAM · ${proj?.name ?? 'Game'}`,
+        detail: `Warmed ${formatBytes(res.bytes_warmed)} (${res.files_warmed} files) · ${formatBytes(res.available_ram_before_bytes)} RAM free`,
+      });
+      return res;
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setBusyProjectId(null);
+    }
+  };
+
   const handleSaveSettings = (next: AppSettings) => {
     saveSettings(next);
     setSettings(next);
@@ -592,6 +631,7 @@ export default function App() {
               projects={projects}
               recovery={recovery}
               settings={settings}
+              shaderCache={shaderCache}
               activityLog={activityLog}
               onAppendActivity={handleAppendActivity}
               onClearActivity={handleClearActivity}
@@ -613,6 +653,8 @@ export default function App() {
               onAddProject={handleAddProject}
               onRemoveProject={handleRemoveProject}
               onTogglePinProject={handleTogglePinProject}
+              onUpdateProjectThreshold={handleUpdateProjectThreshold}
+              onPrewarmProject={handlePrewarmProject}
             />
           )}
 

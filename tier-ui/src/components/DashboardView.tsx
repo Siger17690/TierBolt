@@ -24,6 +24,7 @@ import {
   type DriveBenchmarkResult,
   type ProjectItem,
   type RecoveryStatus,
+  type ShaderCacheEntry,
   type StorageDriveInfo,
 } from '../lib/backend';
 
@@ -33,6 +34,7 @@ interface DashboardViewProps {
   projects: ProjectItem[];
   recovery: RecoveryStatus;
   settings: AppSettings;
+  shaderCache: ShaderCacheEntry[];
   activityLog: ActivityLogItem[];
   onAppendActivity: (entry: Omit<ActivityLogItem, 'id' | 'timestamp'>) => void;
   onClearActivity: () => void;
@@ -65,6 +67,7 @@ export function DashboardView({
   projects,
   recovery,
   settings,
+  shaderCache,
   activityLog,
   onAppendActivity,
   onClearActivity,
@@ -644,6 +647,42 @@ export function DashboardView({
           </div>
         )}
       </div>
+
+      {/* Shader Cache Health Check */}
+      {shaderCache.length > 0 && (
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">Shader cache health</h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                GPU shader cache folders on your PC (keeping them on NVMe SSD with 10 GB+ limit reduces shader stutter)
+              </p>
+            </div>
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {shaderCache.map((sc) => (
+              <div
+                key={sc.name}
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--text-primary)]">{sc.name}</span>
+                  <span
+                    className={`font-mono text-[10px] ${
+                      sc.exists && sc.on_ssd ? 'text-emerald-500' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {sc.exists ? (sc.on_ssd ? `${sc.drive_letter} SSD` : `${sc.drive_letter} HDD`) : 'Not found'}
+                  </span>
+                </div>
+                <div className="mt-1.5 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+                  {sc.exists ? formatBytes(sc.size_bytes) : '—'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Recent Activity Log */}
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">

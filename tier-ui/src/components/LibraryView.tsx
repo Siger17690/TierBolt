@@ -14,6 +14,7 @@ import {
   FolderOpen,
   Radar,
   Pin,
+  Flame,
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
@@ -30,6 +31,7 @@ import {
   type AppSettings,
   type CompressionAlgo,
   type DiscoveredGame,
+  type PrewarmResult,
   type ProjectItem,
   type ScannedAsset,
   type TransferProgress,
@@ -46,6 +48,8 @@ interface LibraryViewProps {
   onAddProject: (project: ProjectItem) => Promise<void>;
   onRemoveProject: (id: string) => Promise<void>;
   onTogglePinProject: (id: string) => Promise<void>;
+  onUpdateProjectThreshold: (id: string, minFileSizeMb: number) => Promise<void>;
+  onPrewarmProject: (id: string) => Promise<PrewarmResult | null>;
 }
 
 export function LibraryView({
@@ -59,6 +63,8 @@ export function LibraryView({
   onAddProject,
   onRemoveProject,
   onTogglePinProject,
+  onUpdateProjectThreshold,
+  onPrewarmProject,
 }: LibraryViewProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [folderPath, setFolderPath] = useState('D:\\SteamLibrary\\steamapps\\common\\Palworld');
@@ -69,6 +75,7 @@ export function LibraryView({
   const [scanError, setScanError] = useState<string | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [discoveredGames, setDiscoveredGames] = useState<DiscoveredGame[] | null>(null);
+  const [prewarmNotice, setPrewarmNotice] = useState<string | null>(null);
 
   const handleDiscoverGames = async () => {
     setDiscovering(true);
@@ -257,6 +264,21 @@ export function LibraryView({
         </div>
       </div>
 
+      {/* Pre-warm RAM Notice */}
+      {prewarmNotice && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-primary)]">
+          <span>{prewarmNotice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss pre-warm notice"
+            onClick={() => setPrewarmNotice(null)}
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
+
       {/* Auto-detected Steam / Epic Games */}
       {discoveredGames !== null && (
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
@@ -389,6 +411,35 @@ export function LibraryView({
 
                 {/* Actions */}
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label={`Minimum file size threshold for ${proj.name}`}
+                    disabled={isBusy}
+                    value={proj.min_file_size_mb ?? settings.minFileSizeMb}
+                    onChange={(e) => void onUpdateProjectThreshold(proj.id, Number(e.target.value))}
+                    title="Minimum file size to scan/cache for this game (use 10-20 MB for Unity/Gacha games)"
+                    className="h-8 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2 font-mono text-xs text-[var(--text-secondary)] focus:outline-none disabled:opacity-50"
+                  >
+                    <option value={100}>&ge; 100 MB</option>
+                    <option value={20}>&ge; 20 MB</option>
+                    <option value={10}>&ge; 10 MB</option>
+                  </select>
+                  <button
+                    onClick={() =>
+                      void onPrewarmProject(proj.id).then((res) => {
+                        if (res) {
+                          setPrewarmNotice(
+                            `Pre-warmed ${proj.name}: ${formatBytes(res.bytes_warmed)} (${res.files_warmed} files) into Standby RAM · ${formatBytes(res.available_ram_before_bytes)} RAM was free`,
+                          );
+                        }
+                      })
+                    }
+                    disabled={isBusy}
+                    title="Read game assets into Windows Standby RAM before launch (zero SSD writes)"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    <Flame className="h-3.5 w-3.5 text-[var(--accent-amber-text)]" strokeWidth={1.5} />
+                    Pre-warm RAM
+                  </button>
                   <button
                     onClick={() => void onTogglePinProject(proj.id)}
                     disabled={isBusy}
