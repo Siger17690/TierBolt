@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Save, KeyRound, Shield, Eye, EyeOff, Check, FolderOpen } from 'lucide-react';
 import { applyFontSize, backend, formatBytes, type AppSettings, type ThemeMode } from '../lib/backend';
 import { t, type FontSize, type Language } from '../lib/i18n';
@@ -11,7 +11,12 @@ interface SettingsViewProps {
 
 export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>({ ...settings });
+  const [autoStart, setAutoStart] = useState(false);
   const [showKey, setShowKey] = useState(false);
+
+  useEffect(() => {
+    void backend.getAutoStart().then(setAutoStart).catch(() => {});
+  }, []);
   const [savedToast, setSavedToast] = useState(false);
   const [whitelistInput, setWhitelistInput] = useState(settings.whitelistExtensions.join(', '));
   const [blacklistExtInput, setBlacklistExtInput] = useState(settings.blacklistExtensions.join(', '));
@@ -175,6 +180,37 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
               );
             })}
           </div>
+        </div>
+
+        <div className="flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">
+              {t(draft.language, 'set.autostart')}
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              {t(draft.language, 'set.autostartSub')}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoStart}
+            aria-label={t(draft.language, 'set.autostart')}
+            onClick={() => {
+              const next = !autoStart;
+              setAutoStart(next);
+              void backend.setAutoStart(next).catch(() => setAutoStart(!next));
+            }}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+              autoStart ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                autoStart ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
         </div>
       </div>
 
@@ -395,7 +431,9 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
 
         <div>
           <label className="block text-xs font-medium text-[var(--text-secondary)]">
-            Local GEMINI_API_KEY (stored only in device localStorage)
+            {backend.isTauri()
+              ? 'Local GEMINI_API_KEY (encrypted with Windows DPAPI per-user)'
+              : 'Local GEMINI_API_KEY (stored only in device localStorage)'}
           </label>
           <div className="mt-1.5 flex gap-2">
             <input

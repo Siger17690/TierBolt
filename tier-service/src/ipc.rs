@@ -320,6 +320,52 @@ fn err_response(code: &str, message: String) -> IpcResponse {
     }
 }
 
+/// Creates a Named Pipe instance secured with SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`:
+/// Full Control for LocalSystem (`SY`) and Builtin Administrators (`BA`),
+/// Read/Write for Interactive Users (`IU`) only.
+#[cfg(windows)]
+fn create_secured_pipe(
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::core::w;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: SDDL literal is valid null-terminated UTF-16; `sd` is freed via `LocalFree` after pipe creation.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|_| std::io::Error::last_os_error())?;
+    }
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+
+    let mut opts = ServerOptions::new();
+    if first_instance {
+        opts.first_pipe_instance(true);
+    }
+    // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` + `PSECURITY_DESCRIPTOR` for the duration of this call.
+    let res = unsafe { opts.create_with_security_attributes_raw(PIPE_NAME, &mut sa as *mut _ as *mut c_void) };
+    unsafe {
+        let _ = LocalFree(HLOCAL(sd.0));
+    }
+    res
+}
+
 /// Runs the Windows Named Pipe IPC server on `\\.\pipe\SmartTierIPC`.
 /// Reads newline-delimited JSON `IpcRequest` messages and replies with JSON `IpcResponse`.
 #[cfg(windows)]
@@ -328,13 +374,10 @@ pub async fn run_ipc_server(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::windows::named_pipe::ServerOptions;
 
-    info!(pipe = PIPE_NAME, "Starting Named Pipe IPC server");
+    info!(pipe = PIPE_NAME, "Starting Named Pipe IPC server (SDDL ACL enabled)");
 
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(PIPE_NAME)?;
+    let mut server = create_secured_pipe(true)?;
 
     loop {
         tokio::select! {
@@ -351,7 +394,17 @@ pub async fn run_ipc_server(
                 }
 
                 let connected_client = server;
-                server = ServerOptions::new().create(PIPE_NAME)?;
+                server = match create_secured_pipe(false) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        error!(%err, "Failed to create next secured pipe instance; retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        match create_secured_pipe(false) {
+                            Ok(s) => s,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                };
 
                 let state_clone = Arc::clone(&state);
                 tokio::spawn(async move {

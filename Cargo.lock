@@ -3366,6 +3366,7 @@ dependencies = [
  "tier-core",
  "tokio",
  "tracing",
+ "windows 0.58.0",
 ]
 
 [[package]]

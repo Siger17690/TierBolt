@@ -2181,6 +2181,172 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+#[tauri::command]
+fn get_auto_start() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "TierBolt",
+            ])
+            .creation_flags(0x0800_0000)
+            .output();
+        return out.map(|o| o.status.success()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_auto_start(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let val = format!("\"{}\" --minimized", exe.display());
+            let status = Command::new("reg.exe")
+                .args(["add", run_key, "/v", "TierBolt", "/t", "REG_SZ", "/d", &val, "/f"])
+                .creation_flags(0x0800_0000)
+                .status()
+                .map_err(|e| format!("failed to update startup registry: {e}"))?;
+            if !status.success() {
+                return Err(format!("reg.exe add failed with status {status}"));
+            }
+        } else {
+            let _ = Command::new("reg.exe")
+                .args(["delete", run_key, "/v", "TierBolt", "/f"])
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Auto-start is only supported on Windows".to_string())
+    }
+}
+
+fn dpapi_key_path() -> PathBuf {
+    journal_path()
+        .parent()
+        .map(|p| p.join("gemini_key.dpapi"))
+        .unwrap_or_else(|| PathBuf::from("gemini_key.dpapi"))
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plaintext.len() as u32,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to `plaintext` for the duration of the call; `out_blob.pbData` is freed via `LocalFree`.
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI CryptProtectData failed: {e}"))?;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let result = slice.to_vec();
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: ciphertext.len() as u32,
+        pbData: ciphertext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to `ciphertext` for the duration of the call; `out_blob.pbData` is freed via `LocalFree`.
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI CryptUnprotectData failed: {e}"))?;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let result = slice.to_vec();
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        Ok(result)
+    }
+}
+
+#[tauri::command]
+fn save_secure_api_key(key: String) -> Result<(), String> {
+    let path = dpapi_key_path();
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let encrypted = dpapi_protect(trimmed.as_bytes())?;
+        std::fs::write(&path, encrypted).map_err(|e| format!("failed to write DPAPI key: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("DPAPI secure key storage is only supported on Windows".to_string())
+    }
+}
+
+#[tauri::command]
+fn load_secure_api_key() -> Result<String, String> {
+    let path = dpapi_key_path();
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    #[cfg(windows)]
+    {
+        let encrypted =
+            std::fs::read(&path).map_err(|e| format!("failed to read DPAPI key: {e}"))?;
+        let decrypted = dpapi_unprotect(&encrypted)?;
+        String::from_utf8(decrypted).map_err(|e| format!("invalid UTF-8 in DPAPI key: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(String::new())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2230,6 +2396,12 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
             let state = app.state::<AppState>();
             spawn_in_app_watcher(
                 app.handle().clone(),
@@ -2271,6 +2443,10 @@ pub fn run() {
             sync_ramdisk,
             minimize_to_tray,
             quit_app,
+            get_auto_start,
+            set_auto_start,
+            save_secure_api_key,
+            load_secure_api_key,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TierBolt Tauri application");

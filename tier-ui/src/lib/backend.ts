@@ -385,8 +385,17 @@ export function loadSettings(): AppSettings {
 }
 
 export function saveSettings(settings: AppSettings): void {
+  if (isTauriRuntime()) {
+    // Store GEMINI_API_KEY encrypted via Windows DPAPI, never plaintext in settings.json / localStorage
+    const stripped: AppSettings = { ...settings, geminiApiKey: '' };
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(stripped));
+    persistUiStateToDisk('settings.json', stripped);
+    void invoke('save_secure_api_key', { key: settings.geminiApiKey ?? '' }).catch(() => {
+      // ignore
+    });
+    return;
+  }
   localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
-  persistUiStateToDisk('settings.json', settings);
 }
 
 export function getAiOptions(settings?: AppSettings): TierAiOptions {
@@ -555,16 +564,31 @@ export const backend = {
       return local;
     };
 
-    const [diskProjects, diskSettings, diskActivity, diskIgnored] = await Promise.all([
+    const [diskProjects, diskSettings, diskActivity, diskIgnored, dpapiKey] = await Promise.all([
       loadOrMigrate<ProjectItem[]>('projects.json', loadMockProjects),
       loadOrMigrate<AppSettings>('settings.json', loadSettings),
       loadOrMigrate<ActivityLogItem[]>('activity.json', loadActivityLog),
       loadOrMigrate<string[]>('ignored.json', loadIgnoredRoots),
+      invoke<string>('load_secure_api_key').catch(() => ''),
     ]);
 
-    const mergedSettings = { ...DEFAULT_SETTINGS, ...diskSettings };
+    const resolvedKey = dpapiKey || diskSettings.geminiApiKey || '';
+    if (!dpapiKey && diskSettings.geminiApiKey) {
+      // Migrate legacy plaintext key from settings.json into DPAPI and clear plaintext
+      void invoke('save_secure_api_key', { key: diskSettings.geminiApiKey }).catch(() => {});
+      persistUiStateToDisk('settings.json', { ...diskSettings, geminiApiKey: '' });
+    }
+
+    const mergedSettings = {
+      ...DEFAULT_SETTINGS,
+      ...diskSettings,
+      geminiApiKey: resolvedKey,
+    };
     localStorage.setItem(TAURI_PROJECTS_STORAGE_KEY, JSON.stringify(diskProjects));
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(mergedSettings));
+    localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({ ...mergedSettings, geminiApiKey: '' }),
+    );
     localStorage.setItem(ACTIVITY_LOG_KEY, JSON.stringify(diskActivity));
     localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify(diskIgnored));
 
@@ -946,6 +970,19 @@ export const backend = {
   async quitApp(): Promise<void> {
     if (isTauriRuntime()) {
       await invoke('quit_app');
+    }
+  },
+
+  async getAutoStart(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('get_auto_start');
+    }
+    return false;
+  },
+
+  async setAutoStart(enabled: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('set_auto_start', { enabled });
     }
   },
 
