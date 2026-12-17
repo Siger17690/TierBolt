@@ -10,6 +10,8 @@ import {
   Pin,
   History,
   RefreshCw,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { explainDiagnosticError, type DiagnosticExplanation } from '@tierbolt/tier-ai';
 import {
@@ -88,6 +90,23 @@ export function DashboardView({
   const [ssdBench, setSsdBench] = useState<DriveBenchmarkResult | null>(initialBench.ssd);
   const [benchError, setBenchError] = useState<string | null>(null);
   const [checkingIntegrity, setCheckingIntegrity] = useState(false);
+  const [projectsPage, setProjectsPage] = useState(1);
+  const [activityPage, setActivityPage] = useState(1);
+
+  const PAGE_SIZE = 5;
+  const projectsTotalPages = Math.max(1, Math.ceil(projects.length / PAGE_SIZE));
+  const safeProjectsPage = Math.min(projectsPage, projectsTotalPages);
+  const pagedProjects = projects.slice(
+    (safeProjectsPage - 1) * PAGE_SIZE,
+    safeProjectsPage * PAGE_SIZE
+  );
+
+  const activityTotalPages = Math.max(1, Math.ceil(activityLog.length / PAGE_SIZE));
+  const safeActivityPage = Math.min(activityPage, activityTotalPages);
+  const pagedActivity = activityLog.slice(
+    (safeActivityPage - 1) * PAGE_SIZE,
+    safeActivityPage * PAGE_SIZE
+  );
   const [integrityReport, setIntegrityReport] = useState<CacheValidationReport | null>(null);
 
   const ssdPct =
@@ -595,8 +614,9 @@ export function DashboardView({
             No games or projects added yet. Open Library and click Auto-detect games or Add folder
           </div>
         ) : (
-          <div className="mt-4 divide-y divide-[var(--border-subtle)]">
-            {projects.map((proj) => {
+          <>
+            <div className="mt-4 divide-y divide-[var(--border-subtle)]">
+              {pagedProjects.map((proj) => {
               const isBoosted = proj.status === 'BoostedOnSsd';
               const isCompressed = isCompressedStatus(proj.status);
               const driveLetter = proj.root_path.slice(0, 2).toUpperCase();
@@ -676,7 +696,16 @@ export function DashboardView({
                 </div>
               );
             })}
-          </div>
+            </div>
+            {projectsTotalPages > 1 && (
+              <PaginationControls
+                page={safeProjectsPage}
+                totalPages={projectsTotalPages}
+                totalItems={projects.length}
+                onPageChange={setProjectsPage}
+              />
+            )}
+          </>
         )}
       </div>
 
@@ -743,20 +772,72 @@ export function DashboardView({
             No actions recorded yet. Run Copy to SSD Cache, Compress, or Quick drive benchmark to see activity here.
           </div>
         ) : (
-          <div className="mt-4 divide-y divide-[var(--border-subtle)]">
-            {activityLog.slice(0, 8).map((item) => (
-              <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 text-xs">
-                <div className="min-w-0">
-                  <div className="font-medium text-[var(--text-primary)]">{item.title}</div>
-                  <div className="font-mono text-[var(--text-muted)]">{item.detail}</div>
+          <>
+            <div className="mt-4 divide-y divide-[var(--border-subtle)]">
+              {pagedActivity.map((item) => (
+                <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--text-primary)]">{item.title}</div>
+                    <div className="font-mono text-[var(--text-muted)]">{item.detail}</div>
+                  </div>
+                  <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                    {formatRelativeTime(item.timestamp)}
+                  </span>
                 </div>
-                <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                  {formatRelativeTime(item.timestamp)}
-                </span>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+            {activityTotalPages > 1 && (
+              <PaginationControls
+                page={safeActivityPage}
+                totalPages={activityTotalPages}
+                totalItems={activityLog.length}
+                onPageChange={setActivityPage}
+              />
+            )}
+          </>
         )}
+      </div>
+    </div>
+  );
+}
+
+function PaginationControls({
+  page,
+  totalPages,
+  totalItems,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  totalItems: number;
+  onPageChange: (nextPage: number) => void;
+}) {
+  return (
+    <div className="mt-4 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-xs">
+      <span className="font-mono tabular-nums text-[var(--text-muted)]">
+        Page {page} / {totalPages} · {totalItems} items
+      </span>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => onPageChange(Math.max(1, page - 1))}
+          disabled={page <= 1}
+          aria-label="Previous page"
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-40"
+        >
+          <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+          Prev
+        </button>
+        <button
+          type="button"
+          onClick={() => onPageChange(Math.min(totalPages, page + 1))}
+          disabled={page >= totalPages}
+          aria-label="Next page"
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-40"
+        >
+          Next
+          <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+        </button>
       </div>
     </div>
   );

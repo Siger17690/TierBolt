@@ -13,30 +13,43 @@ const COPY_BUF_SIZE: usize = 256 * 1024;
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a file symbolic link at `link` pointing to `target`.
+///
+/// On Windows, tries creating a standard privileged symlink first (`SYMBOLIC_LINK_FLAGS(0)`)
+/// so elevated processes produce trusted symlinks, and falls back to
+/// `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` on `ERROR_PRIVILEGE_NOT_HELD` (1314).
 #[cfg(windows)]
 fn create_file_symlink(link: &Path, target: &Path) -> std::io::Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{
-        CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+        CreateSymbolicLinkW, SYMBOLIC_LINK_FLAGS, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     };
 
     let link_w = HSTRING::from(link.as_os_str());
     let target_w = HSTRING::from(target.as_os_str());
 
     // SAFETY: `link_w` and `target_w` are valid null-terminated UTF-16 strings for the call duration.
-    let ok = unsafe {
-        CreateSymbolicLinkW(
-            &link_w,
-            &target_w,
-            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-        )
-    };
-
+    let ok = unsafe { CreateSymbolicLinkW(&link_w, &target_w, SYMBOLIC_LINK_FLAGS(0)) };
     if ok.as_bool() {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+        return Ok(());
     }
+
+    let first_err = std::io::Error::last_os_error();
+    if first_err.raw_os_error() == Some(1314) {
+        // SAFETY: `link_w` and `target_w` are valid null-terminated UTF-16 strings for the call duration.
+        let ok_unpriv = unsafe {
+            CreateSymbolicLinkW(
+                &link_w,
+                &target_w,
+                SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+            )
+        };
+        if ok_unpriv.as_bool() {
+            return Ok(());
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+
+    Err(first_err)
 }
 
 #[cfg(not(windows))]
@@ -92,6 +105,49 @@ pub fn check_symlink_privilege() -> bool {
 
     let _ = fs::remove_dir_all(&probe_dir);
     ok
+}
+
+/// Performs a 0-byte pre-flight symlink creation and traversal test between `src_dir` and `dst_dir`
+/// before any multi-GB file copy or journal transaction begins.
+fn preflight_symlink_check(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    if !dst_dir.as_os_str().is_empty() {
+        fs::create_dir_all(dst_dir)?;
+    }
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let probe_target = dst_dir.join(format!(".tierbolt_probe_target_{pid}_{seq}"));
+    let probe_link = src_dir.join(format!(".tierbolt_probe_link_{pid}_{seq}"));
+
+    File::create(&probe_target)?;
+
+    if let Err(err) = create_file_symlink(&probe_link, &probe_target) {
+        let _ = fs::remove_file(&probe_link);
+        let _ = fs::remove_file(&probe_target);
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(1314) {
+            return Err(CoreError::SymlinkPrivilegeDenied);
+        }
+        return Err(CoreError::Io(err));
+    }
+
+    let open_res = File::open(&probe_link);
+    let _ = fs::remove_file(&probe_link);
+    let _ = fs::remove_file(&probe_target);
+
+    if let Err(err) = open_res {
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(448) {
+            return Err(CoreError::InvalidState(format!(
+                "Windows blocked symlink traversal (os error 448 / untrusted mount point) between '{}' and '{}' — run TierBolt and the game with matching privilege level or check folder ownership",
+                src_dir.display(),
+                dst_dir.display()
+            )));
+        }
+        return Err(CoreError::Io(err));
+    }
+
+    Ok(())
 }
 
 /// Opens `path` with exclusive access (`FILE_SHARE_NONE` on Windows) to ensure no other
@@ -194,6 +250,11 @@ pub fn boost_file(journal: &JournalDb, src: &Path, dst: &Path) -> Result<Journal
     // 1. Exclusive lock check (FILE_SHARE_NONE)
     let mut src_handle = open_exclusive_read(src)?;
     let expected_size = src_handle.metadata()?.len();
+
+    // 1b. 0-byte pre-flight symlink & mount-point traversal check (avoids wasted SSD TBW)
+    let src_parent = src.parent().unwrap_or_else(|| Path::new(""));
+    let dst_parent = dst.parent().unwrap_or_else(|| Path::new(""));
+    preflight_symlink_check(src_parent, dst_parent)?;
 
     // 2. INIT
     let mut entry = journal.begin_transaction(src, dst, JournalOperation::Boost, expected_size)?;

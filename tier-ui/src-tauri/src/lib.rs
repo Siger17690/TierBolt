@@ -623,12 +623,19 @@ fn execute_boost_project(
         if send_ipc_request(&req).is_ok() {
             boosted_count += 1;
         } else if let Err(err) = boost_file(&journal, &asset.path, &target_path) {
+            let is_fatal_symlink_err = matches!(err, tier_core::models::CoreError::SymlinkPrivilegeDenied);
             let msg = err.to_string();
             append_log(
                 "WARN",
                 &format!("Skipping file '{}': {}", asset.path.display(), msg),
             );
-            last_file_err = Some(msg);
+            last_file_err = Some(msg.clone());
+            if is_fatal_symlink_err
+                || msg.contains("448")
+                || msg.contains("untrusted mount point")
+            {
+                break;
+            }
             continue;
         } else {
             boosted_count += 1;
@@ -1738,6 +1745,11 @@ fn is_launcher_or_helper_exe(exe_path: &Path) -> bool {
         "unins",
         "installer",
         "zfgamebrowser",
+        "crashhandler",
+        "crashpad",
+        "qtwebengine",
+        "cefview",
+        "platformprocess",
     ] {
         if fname.contains(kw) {
             return true;

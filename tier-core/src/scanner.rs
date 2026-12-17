@@ -340,4 +340,27 @@ mod tests {
         assert!(validate_safe_path(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
         assert!(validate_safe_path(Path::new(r"C:\Windows")).is_err());
     }
+
+    #[test]
+    fn scan_directory_matches_modern_game_archives_chk_and_bin() {
+        let temp = TempDirGuard::new("modern_archives");
+        let root = &temp.path;
+
+        let cfg = ScanConfig {
+            min_size_bytes: 1024,
+            ..ScanConfig::default()
+        };
+
+        let chk_file = root.join("Endfield_Data/StreamingAssets/VFS/chunk01.chk");
+        let bin_file = root.join("content/pkg/assets.bin");
+        write_sized_file(&chk_file, 2048);
+        write_sized_file(&bin_file, 1536);
+
+        let results = scan_directory(root, &cfg).expect("scan succeeds");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].path, chk_file);
+        assert_eq!(results[0].extension, ".chk");
+        assert_eq!(results[1].path, bin_file);
+        assert_eq!(results[1].extension, ".bin");
+    }
 }

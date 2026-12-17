@@ -320,6 +320,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     '.pak', '.vpk', '.archive', '.ucas', '.utoc', '.cas',
     '.ba2', '.bsa', '.big', '.pck', '.obb', '.bundle',
     '.assets', '.unity3d', '.resource', '.grp',
+    '.chk', '.bin', '.blk', '.bank', '.cpk', '.awb', '.usm', '.dat',
     '.mp4', '.mov', '.mkv', '.mxf', '.braw', '.r3d', '.wav', '.avi',
   ],
   blacklistExtensions: [
@@ -374,11 +375,31 @@ function persistUiStateToDisk(filename: string, data: unknown): void {
   });
 }
 
+function mergeWhitelistExtensions(saved?: string[]): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const ext of [...(saved ?? []), ...DEFAULT_SETTINGS.whitelistExtensions]) {
+    const trimmed = ext.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.startsWith('.') ? trimmed.toLowerCase() : `.${trimmed.toLowerCase()}`;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      merged.push(normalized);
+    }
+  }
+  return merged;
+}
+
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      whitelistExtensions: mergeWhitelistExtensions(parsed.whitelistExtensions),
+    };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -582,6 +603,7 @@ export const backend = {
     const mergedSettings = {
       ...DEFAULT_SETTINGS,
       ...diskSettings,
+      whitelistExtensions: mergeWhitelistExtensions(diskSettings.whitelistExtensions),
       geminiApiKey: resolvedKey,
     };
     localStorage.setItem(TAURI_PROJECTS_STORAGE_KEY, JSON.stringify(diskProjects));
