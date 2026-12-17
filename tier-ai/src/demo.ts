@@ -6,7 +6,7 @@ import {
   type FileEntry,
 } from './index.js';
 
-const sampleRoot = 'C:\\Users\\zaqws\\Games\\CyberStrikeUE5';
+const sampleRoot = 'C:\\Users\\demo\\Games\\CyberStrikeUE5';
 const sampleFiles: FileEntry[] = [
   {
     path: `${sampleRoot}\\CyberStrike\\Content\\Paks\\pakchunk0-Windows.pak`,
@@ -55,7 +55,7 @@ async function main() {
     errorCode: '1314',
     operation: 'CreateSymbolicLinkW',
     rawLog:
-      'CreateSymbolicLinkW failed for C:\\Users\\zaqws\\Games\\CyberStrikeUE5\\pakchunk0-Windows.pak: ERROR_PRIVILEGE_NOT_HELD (1314)',
+      'CreateSymbolicLinkW failed for C:\\Users\\demo\\Games\\CyberStrikeUE5\\pakchunk0-Windows.pak: ERROR_PRIVILEGE_NOT_HELD (1314)',
   });
   console.log(JSON.stringify(explanation, null, 2));
 }
