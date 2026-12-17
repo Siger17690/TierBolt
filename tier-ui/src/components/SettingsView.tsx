@@ -128,7 +128,7 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
         </div>
 
         <div>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[var(--text-secondary)]">
+          <div className="flex justify-between text-xs font-medium text-[var(--text-secondary)]">
             <span>Max SSD cache quota</span>
             <span className="font-mono tabular-nums text-[var(--accent-amber-text)]">
               Used {formatBytes(ssdUsedBytes)} / {draft.maxQuotaGb} GB (

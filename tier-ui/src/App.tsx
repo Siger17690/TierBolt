@@ -278,7 +278,6 @@ export default function App() {
             boost_coverage_pct: payload.coverage_pct,
             cache_status: 'healthy',
             is_playing: false,
-            last_accessed: Math.floor(Date.now() / 1000),
           };
           void backend.addProject(updatedProj);
           return updatedProj;
