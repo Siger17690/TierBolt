@@ -268,6 +268,22 @@ export default function App() {
 
     register<PostGameNotification>('post-game-notification', (payload) => {
       setPostGameNotice(payload);
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (p.id !== payload.project_id) return p;
+          const updatedProj: ProjectItem = {
+            ...p,
+            status: payload.copied_bytes > 0 ? 'BoostedOnSsd' : p.status,
+            tiered_size_bytes: payload.copied_bytes,
+            boost_coverage_pct: payload.coverage_pct,
+            cache_status: 'healthy',
+            is_playing: false,
+            last_accessed: Math.floor(Date.now() / 1000),
+          };
+          void backend.addProject(updatedProj);
+          return updatedProj;
+        }),
+      );
       handleAppendActivity({
         action: 'copy_ssd',
         title: `Auto-copy to SSD Cache · ${payload.project_name}`,
@@ -629,7 +645,11 @@ export default function App() {
           )}
 
           {activeTab === 'settings' && (
-            <SettingsView settings={settings} onSaveSettings={handleSaveSettings} />
+            <SettingsView
+              settings={settings}
+              ssdUsedBytes={stats?.ssd_used_bytes ?? 0}
+              onSaveSettings={handleSaveSettings}
+            />
           )}
         </div>
       </main>

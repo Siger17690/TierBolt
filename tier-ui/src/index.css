@@ -25,6 +25,8 @@
   --scroll-track: #0d0d0e;
   --scroll-thumb: #27272a;
   --scroll-thumb-hover: #3f3f46;
+  --selection-bg: rgba(245, 158, 11, 0.35);
+  --selection-text: #fafafa;
 }
 
 :root[data-theme="light"] {
@@ -52,6 +54,8 @@
   --scroll-track: #f4f4f5;
   --scroll-thumb: #d4d4d8;
   --scroll-thumb-hover: #a1a1aa;
+  --selection-bg: rgba(217, 119, 6, 0.25);
+  --selection-text: #18181b;
 }
 
 @layer base {
@@ -61,6 +65,11 @@
     color: var(--text-primary);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--selection-bg);
+    color: var(--selection-text);
   }
 
   ::-webkit-scrollbar {

@@ -1,13 +1,14 @@
 import { useState } from 'react';
 import { Save, KeyRound, Shield, Eye, EyeOff, Check, FolderOpen } from 'lucide-react';
-import { backend, type AppSettings, type ThemeMode } from '../lib/backend';
+import { backend, formatBytes, type AppSettings, type ThemeMode } from '../lib/backend';
 
 interface SettingsViewProps {
   settings: AppSettings;
+  ssdUsedBytes: number;
   onSaveSettings: (next: AppSettings) => void;
 }
 
-export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
+export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>({ ...settings });
   const [showKey, setShowKey] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
@@ -127,9 +128,15 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
         </div>
 
         <div>
-          <div className="flex justify-between text-xs font-medium text-[var(--text-secondary)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[var(--text-secondary)]">
             <span>Max SSD cache quota</span>
-            <span className="font-mono tabular-nums text-[var(--accent-amber-text)]">{draft.maxQuotaGb} GB</span>
+            <span className="font-mono tabular-nums text-[var(--accent-amber-text)]">
+              Used {formatBytes(ssdUsedBytes)} / {draft.maxQuotaGb} GB (
+              {draft.maxQuotaGb > 0
+                ? Math.min(100, Math.round((ssdUsedBytes / (draft.maxQuotaGb * 1024 ** 3)) * 100))
+                : 0}
+              %)
+            </span>
           </div>
           <input
             type="range"
