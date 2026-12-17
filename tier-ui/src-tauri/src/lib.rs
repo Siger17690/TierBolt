@@ -1,0 +1,1540 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager, State};
+use sysinfo::{DiskKind, Disks, MemoryRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use tier_core::journal::JournalDb;
+use tier_core::models::{
+    CacheValidationReport, CompressionAlgo, DashboardStats, IpcRequest, IpcResponse,
+    MIN_SSD_FREE_SPACE_BYTES, PIPE_NAME, RamDiskConfig, RamDiskStatus, ScanConfig, ScannedAsset,
+};
+use tier_core::mover::{
+    boost_file, check_symlink_privilege as core_check_symlink_privilege, restore_file,
+};
+use tier_core::scanner::{is_blacklisted, scan_directory};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMode {
+    Portable,
+    Installed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeInfo {
+    pub mode: AppMode,
+    pub service_connected: bool,
+    pub journal_path: String,
+    pub symlink_privilege_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredGame {
+    pub name: String,
+    pub root_path: String,
+    pub launcher: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgressEvent {
+    pub project_root: String,
+    pub current_file: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub speed_mb_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageDriveInfo {
+    pub name: String,
+    pub mount_point: String,
+    pub kind: String,
+    pub bus_type: String,
+    pub hardware_label: String,
+    pub model: String,
+    pub speed_tier: u8,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriveBenchmarkResult {
+    pub path: String,
+    pub size_mb: u64,
+    pub write_mb_s: f64,
+    pub read_mb_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BoostProjectResult {
+    pub boosted_count: usize,
+    pub copied_bytes: u64,
+    pub total_candidate_bytes: u64,
+    pub coverage_pct: f64,
+    pub skipped_due_to_quota_bytes: u64,
+    pub needs_more_quota: bool,
+    pub recommended_quota_gb: u64,
+    pub stopped_by_free_space_guardrail: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatcherProjectInfo {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub pinned: bool,
+    pub on_hdd: bool,
+    pub boosted_bytes: u64,
+    pub total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedWatcherConfig {
+    pub projects: Vec<WatcherProjectInfo>,
+    pub ignored_roots: Vec<String>,
+    pub auto_boost_on_exit: bool,
+    pub ssd_cache_dir: PathBuf,
+    pub ssd_quota_bytes: u64,
+    pub lru_cooldown_hours: u64,
+}
+
+impl Default for SharedWatcherConfig {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            ignored_roots: Vec::new(),
+            auto_boost_on_exit: true,
+            ssd_cache_dir: PathBuf::from(r"C:\SmartTierCache"),
+            ssd_quota_bytes: 50 * 1024 * 1024 * 1024,
+            lru_cooldown_hours: 72,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AppState {
+    pub watcher_config: Arc<Mutex<SharedWatcherConfig>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GameActivityEvent {
+    pub project_id: String,
+    pub status: String,
+    pub last_played_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GameAutoAddedEvent {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub total_size_bytes: u64,
+    pub asset_count: usize,
+    pub last_played_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PostGameNotificationEvent {
+    pub project_id: String,
+    pub project_name: String,
+    pub copied_bytes: u64,
+    pub total_candidate_bytes: u64,
+    pub coverage_pct: f64,
+    pub needs_more_quota: bool,
+    pub recommended_quota_gb: u64,
+    pub stopped_by_free_space: bool,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sanitize_game_folder_name(root: &Path) -> String {
+    let raw = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("GameCache");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "GameCache".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn per_game_cache_root(ssd_cache_root: &Path, project_root: &Path) -> PathBuf {
+    ssd_cache_root.join(sanitize_game_folder_name(project_root))
+}
+
+fn available_disk_bytes_for_path(path: &Path) -> u64 {
+    let disks = Disks::new_with_refreshed_list();
+    let target_lower = path.to_string_lossy().to_ascii_lowercase();
+    let mut best_len = 0usize;
+    let mut best_avail = 0u64;
+    for disk in disks.list() {
+        let mp = disk.mount_point().to_string_lossy().to_ascii_lowercase();
+        if target_lower.starts_with(&mp) && mp.len() >= best_len {
+            best_len = mp.len();
+            best_avail = disk.available_space();
+        }
+    }
+    best_avail
+}
+
+/// Detects whether TierBolt is running in Portable mode (`TIERBOLT_PORTABLE=1` or `portable.flag`
+/// next to the executable) vs Installed mode (`%LOCALAPPDATA%\TierBolt`).
+fn detect_app_mode() -> (AppMode, PathBuf) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    let portable_env = std::env::var("TIERBOLT_PORTABLE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let portable_flag = exe_dir
+        .as_ref()
+        .map(|d| d.join("portable.flag").exists())
+        .unwrap_or(false);
+
+    if portable_env || portable_flag {
+        let base = exe_dir.unwrap_or_else(|| PathBuf::from("."));
+        let data_dir = base.join("data");
+        let _ = std::fs::create_dir_all(&data_dir);
+        return (AppMode::Portable, data_dir.join("journal.db"));
+    }
+
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let data_dir = local_app_data.join("TierBolt");
+    let _ = std::fs::create_dir_all(&data_dir);
+    (AppMode::Installed, data_dir.join("journal.db"))
+}
+
+fn journal_path() -> PathBuf {
+    detect_app_mode().1
+}
+
+fn log_file_path() -> PathBuf {
+    let jpath = journal_path();
+    jpath
+        .parent()
+        .map(|p| p.join("tierbolt.log"))
+        .unwrap_or_else(|| PathBuf::from("tierbolt.log"))
+}
+
+fn append_log(level: &str, message: &str) {
+    let path = log_file_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let old_path = path.with_extension("log.old");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(&path, &old_path);
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let ts = now_epoch_secs();
+        let _ = writeln!(file, "[{ts}] [{level}] {message}");
+    }
+}
+
+/// Sends an `IpcRequest` over the local Named Pipe (`\\.\pipe\SmartTierIPC`) to `tier-service`.
+/// Returns `Err` if the service is not running or communication fails so callers can fall back to `tier_core`.
+fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(PIPE_NAME)
+        .map_err(|e| format!("failed to connect to {PIPE_NAME}: {e}"))?;
+
+    let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    payload.push('\n');
+    pipe.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
+    pipe.flush().map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(pipe);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+
+    let resp: IpcResponse = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+    if let IpcResponse::Error { code, message } = resp {
+        return Err(format!("[{code}] {message}"));
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+fn get_runtime_info() -> RuntimeInfo {
+    let (mode, jpath) = detect_app_mode();
+    let service_connected = matches!(send_ipc_request(&IpcRequest::Ping), Ok(IpcResponse::Pong));
+    RuntimeInfo {
+        mode,
+        service_connected,
+        journal_path: jpath.to_string_lossy().into_owned(),
+        symlink_privilege_ok: core_check_symlink_privilege(),
+    }
+}
+
+#[tauri::command]
+fn get_dashboard_stats(
+    ssd_cache_path: Option<String>,
+    ssd_quota_gb: Option<u64>,
+) -> Result<DashboardStats, String> {
+    if let Ok(IpcResponse::DashboardStats(stats)) = send_ipc_request(&IpcRequest::GetDashboardStats)
+    {
+        return Ok(stats);
+    }
+
+    let disks = Disks::new_with_refreshed_list();
+    let cache_prefix = ssd_cache_path
+        .as_deref()
+        .unwrap_or("C:\\")
+        .chars()
+        .take(2)
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    let mut hdd_total_bytes: u64 = 0;
+    let mut hdd_free_bytes: u64 = 0;
+    for disk in disks.list() {
+        let mount = disk.mount_point().to_string_lossy().to_ascii_lowercase();
+        if !mount.starts_with(&cache_prefix) && disk.total_space() > 0 {
+            hdd_total_bytes += disk.total_space();
+            hdd_free_bytes += disk.available_space();
+        }
+    }
+    // Single-drive machines: fall back to summing all mounted disks if no secondary drive exists
+    if hdd_total_bytes == 0 {
+        for disk in disks.list() {
+            hdd_total_bytes += disk.total_space();
+            hdd_free_bytes += disk.available_space();
+        }
+    }
+
+    let jpath = journal_path();
+    let (ssd_used_bytes, active_boosted_projects) = match JournalDb::open(&jpath) {
+        Ok(db) => {
+            let used = db.total_boosted_bytes().unwrap_or(0);
+            let active = db.list_active_boosted().map(|v| v.len()).unwrap_or(0);
+            (used, active)
+        }
+        Err(_) => (0, 0),
+    };
+
+    let ssd_quota_bytes = ssd_quota_gb.unwrap_or(50) * 1024 * 1024 * 1024;
+
+    Ok(DashboardStats {
+        hdd_total_bytes,
+        hdd_free_bytes,
+        ssd_quota_bytes,
+        ssd_used_bytes,
+        tbw_bytes: ssd_used_bytes,
+        active_boosted_projects,
+        symlink_privilege_ok: core_check_symlink_privilege(),
+    })
+}
+
+#[tauri::command]
+fn check_symlink_privilege() -> Result<bool, String> {
+    if let Ok(IpcResponse::SymlinkPrivilege(ok)) =
+        send_ipc_request(&IpcRequest::CheckSymlinkPrivilege)
+    {
+        return Ok(ok);
+    }
+    Ok(core_check_symlink_privilege())
+}
+
+#[tauri::command]
+fn scan_folder(root: String, config: Option<ScanConfig>) -> Result<Vec<ScannedAsset>, String> {
+    let scan_cfg = config.unwrap_or_default();
+    let root_path = PathBuf::from(&root);
+
+    if let Ok(IpcResponse::ScanResult(assets)) = send_ipc_request(&IpcRequest::ScanDirectory {
+        root: root_path.clone(),
+        config: scan_cfg.clone(),
+    }) {
+        return Ok(assets);
+    }
+
+    scan_directory(&root_path, &scan_cfg).map_err(|e| e.to_string())
+}
+
+fn emit_progress(
+    app: &tauri::AppHandle,
+    project_root: &str,
+    current_file: &std::path::Path,
+    file_index: usize,
+    total_files: usize,
+    bytes_done: u64,
+    total_bytes: u64,
+    started: Instant,
+) {
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let speed_mb_s = (bytes_done as f64 / (1024.0 * 1024.0)) / elapsed;
+    let percent = if total_bytes > 0 {
+        ((bytes_done as f64 / total_bytes as f64) * 100.0).min(100.0)
+    } else {
+        100.0
+    };
+    let _ = app.emit(
+        "transfer-progress",
+        TransferProgressEvent {
+            project_root: project_root.to_string(),
+            current_file: current_file.to_string_lossy().into_owned(),
+            file_index,
+            total_files,
+            bytes_done,
+            total_bytes,
+            percent,
+            speed_mb_s,
+        },
+    );
+}
+
+fn execute_boost_project(
+    app: &tauri::AppHandle,
+    project_root: String,
+    ssd_cache_root: String,
+    config: Option<ScanConfig>,
+    quota_bytes: Option<u64>,
+) -> Result<BoostProjectResult, String> {
+    let cfg = config.unwrap_or_default();
+    let root_path = PathBuf::from(&project_root);
+    let cache_base = PathBuf::from(&ssd_cache_root);
+    let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+    let assets = scan_folder(project_root.clone(), Some(cfg))?;
+    let total_files = assets.len();
+    let total_candidate_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
+    let started = Instant::now();
+
+    let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+    let current_used_bytes = journal.total_boosted_bytes().unwrap_or(0);
+    let quota_limit = quota_bytes.unwrap_or(50 * 1024 * 1024 * 1024);
+    let mut remaining_quota = quota_limit.saturating_sub(current_used_bytes);
+    let mut ssd_avail = available_disk_bytes_for_path(&cache_base);
+
+    let mut boosted_count = 0usize;
+    let mut copied_bytes = 0u64;
+    let mut skipped_due_to_quota_bytes = 0u64;
+    let mut stopped_by_free_space_guardrail = false;
+
+    for (idx, asset) in assets.into_iter().enumerate() {
+        // 15 GB minimum Windows free space guardrail
+        if ssd_avail < MIN_SSD_FREE_SPACE_BYTES.saturating_add(asset.size_bytes) {
+            stopped_by_free_space_guardrail = true;
+            break;
+        }
+
+        // Quota guardrail (Partial Boost: skip oversized files and try smaller fitting ones)
+        if asset.size_bytes > remaining_quota {
+            skipped_due_to_quota_bytes = skipped_due_to_quota_bytes.saturating_add(asset.size_bytes);
+            continue;
+        }
+
+        emit_progress(
+            app,
+            &project_root,
+            &asset.relative_path,
+            idx + 1,
+            total_files,
+            copied_bytes,
+            total_candidate_bytes,
+            started,
+        );
+
+        let target_path = game_cache_root.join(&asset.relative_path);
+        let req = IpcRequest::BoostFile {
+            source_path: asset.path.clone(),
+            target_path: target_path.clone(),
+        };
+
+        if send_ipc_request(&req).is_ok() {
+            boosted_count += 1;
+        } else {
+            boost_file(&journal, &asset.path, &target_path).map_err(|e| e.to_string())?;
+            boosted_count += 1;
+        }
+
+        copied_bytes = copied_bytes.saturating_add(asset.size_bytes);
+        remaining_quota = remaining_quota.saturating_sub(asset.size_bytes);
+        ssd_avail = ssd_avail.saturating_sub(asset.size_bytes);
+
+        emit_progress(
+            app,
+            &project_root,
+            &asset.relative_path,
+            idx + 1,
+            total_files,
+            copied_bytes,
+            total_candidate_bytes,
+            started,
+        );
+    }
+
+    let coverage_pct = if total_candidate_bytes == 0 {
+        100.0
+    } else {
+        ((copied_bytes as f64 / total_candidate_bytes as f64) * 100.0).min(100.0)
+    };
+    let needs_more_quota = skipped_due_to_quota_bytes > 0;
+    let needed_total_bytes = current_used_bytes.saturating_add(total_candidate_bytes);
+    let recommended_quota_gb = ((needed_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)).ceil() as u64).max(10);
+
+    append_log(
+        "INFO",
+        &format!(
+            "boost_project '{}': boosted_count={} copied_bytes={} total_candidate_bytes={} coverage={:.1}% needs_more_quota={} free_space_guardrail={}",
+            project_root,
+            boosted_count,
+            copied_bytes,
+            total_candidate_bytes,
+            coverage_pct,
+            needs_more_quota,
+            stopped_by_free_space_guardrail
+        ),
+    );
+
+    Ok(BoostProjectResult {
+        boosted_count,
+        copied_bytes,
+        total_candidate_bytes,
+        coverage_pct,
+        skipped_due_to_quota_bytes,
+        needs_more_quota,
+        recommended_quota_gb,
+        stopped_by_free_space_guardrail,
+    })
+}
+
+#[tauri::command]
+async fn boost_project(
+    app: tauri::AppHandle,
+    project_root: String,
+    ssd_cache_root: String,
+    config: Option<ScanConfig>,
+    quota_bytes: Option<u64>,
+) -> Result<BoostProjectResult, String> {
+    tokio::task::spawn_blocking(move || {
+        execute_boost_project(&app, project_root, ssd_cache_root, config, quota_bytes)
+    })
+    .await
+    .map_err(|e| format!("boost task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_project(
+    app: tauri::AppHandle,
+    project_root: String,
+    ssd_cache_root: String,
+    config: Option<ScanConfig>,
+) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || {
+        let root_path = PathBuf::from(&project_root);
+        let cache_base = PathBuf::from(&ssd_cache_root);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let cfg = config.unwrap_or_default();
+        let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
+        let total_files = assets.len();
+        let total_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
+        let started = Instant::now();
+
+        let mut restored_count = 0usize;
+        let mut bytes_done = 0u64;
+        let mut fallback_journal: Option<JournalDb> = None;
+
+        for (idx, asset) in assets.into_iter().enumerate() {
+            emit_progress(
+                &app,
+                &project_root,
+                &asset.relative_path,
+                idx + 1,
+                total_files,
+                bytes_done,
+                total_bytes,
+                started,
+            );
+
+            let per_game_ssd_path = game_cache_root.join(&asset.relative_path);
+            let legacy_ssd_path = cache_base.join(&asset.relative_path);
+            let ssd_path = if per_game_ssd_path.exists() {
+                per_game_ssd_path
+            } else {
+                legacy_ssd_path
+            };
+            let req = IpcRequest::RestoreFile {
+                source_path: asset.path.clone(),
+                target_path: ssd_path.clone(),
+            };
+
+            if send_ipc_request(&req).is_ok() {
+                restored_count += 1;
+            } else if ssd_path.exists() {
+                if fallback_journal.is_none() {
+                    fallback_journal =
+                        Some(JournalDb::open(&journal_path()).map_err(|e| e.to_string())?);
+                }
+                if let Some(ref journal) = fallback_journal {
+                    restore_file(journal, &asset.path, &ssd_path).map_err(|e| e.to_string())?;
+                    restored_count += 1;
+                }
+            }
+
+            bytes_done += asset.size_bytes;
+            emit_progress(
+                &app,
+                &project_root,
+                &asset.relative_path,
+                idx + 1,
+                total_files,
+                bytes_done,
+                total_bytes,
+                started,
+            );
+        }
+
+        append_log(
+            "INFO",
+            &format!("restore_project '{}': restored_count={}", project_root, restored_count),
+        );
+        Ok(restored_count)
+    })
+    .await
+    .map_err(|e| format!("restore task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn compress_project(
+    app: tauri::AppHandle,
+    project_root: String,
+    algo: CompressionAlgo,
+    config: Option<ScanConfig>,
+) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || {
+        let root_path = PathBuf::from(&project_root);
+        let cfg = config.unwrap_or_default();
+        let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
+
+        let Some(algo_arg) = algo.as_compact_arg() else {
+            return Ok(0);
+        };
+
+        let total_files = assets.len();
+        let total_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
+        let started = Instant::now();
+        let mut bytes_done = 0u64;
+        let mut compressed_count = 0usize;
+
+        for (idx, asset) in assets.into_iter().enumerate() {
+            if is_blacklisted(&asset.path, &cfg) {
+                continue;
+            }
+
+            emit_progress(
+                &app,
+                &project_root,
+                &asset.relative_path,
+                idx + 1,
+                total_files,
+                bytes_done,
+                total_bytes,
+                started,
+            );
+
+            let req = IpcRequest::CompressFile {
+                path: asset.path.clone(),
+                algo,
+            };
+            if send_ipc_request(&req).is_ok() {
+                compressed_count += 1;
+            } else {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let status = Command::new("compact.exe")
+                        .arg("/C")
+                        .arg(format!("/EXE:{algo_arg}"))
+                        .arg(&asset.path)
+                        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                        .status()
+                        .map_err(|e| format!("failed to run compact.exe: {e}"))?;
+                    if !status.success() {
+                        return Err(format!(
+                            "compact.exe failed for {} with exit status {status}",
+                            asset.path.display()
+                        ));
+                    }
+                    compressed_count += 1;
+                }
+
+                #[cfg(not(windows))]
+                {
+                    let _ = algo_arg;
+                    return Err(
+                        "Windows transparent compression is only supported on Windows".to_string(),
+                    );
+                }
+            }
+
+            bytes_done = bytes_done.saturating_add(asset.size_bytes);
+            emit_progress(
+                &app,
+                &project_root,
+                &asset.relative_path,
+                idx + 1,
+                total_files,
+                bytes_done,
+                total_bytes,
+                started,
+            );
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "compress_project '{}' ({:?}): compressed_count={}",
+                project_root, algo, compressed_count
+            ),
+        );
+        Ok(compressed_count)
+    })
+    .await
+    .map_err(|e| format!("compress task failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_ramdisk_status() -> Result<RamDiskStatus, String> {
+    if let Ok(IpcResponse::RamDiskStatus(status)) =
+        send_ipc_request(&IpcRequest::GetRamDiskStatus)
+    {
+        return Ok(status);
+    }
+
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    );
+    let system_ram_mb = sys.total_memory() / (1024 * 1024);
+    let eligible = system_ram_mb >= 16 * 1024;
+    let max_allowed_mb = (system_ram_mb * 15) / 100;
+
+    Ok(RamDiskStatus {
+        mounted: false,
+        mount_point: None,
+        size_mb: 0,
+        used_mb: 0,
+        system_ram_mb,
+        max_allowed_mb,
+        eligible,
+        last_synced_at: None,
+    })
+}
+
+#[tauri::command]
+fn mount_ramdisk(config: RamDiskConfig) -> Result<RamDiskStatus, String> {
+    match send_ipc_request(&IpcRequest::MountRamDisk(config))? {
+        IpcResponse::RamDiskStatus(status) => Ok(status),
+        other => Err(format!("unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn unmount_ramdisk(mount_point: String, backup_dir: Option<String>) -> Result<RamDiskStatus, String> {
+    let req = IpcRequest::UnmountRamDisk {
+        mount_point: PathBuf::from(mount_point),
+        backup_dir: backup_dir.map(PathBuf::from),
+    };
+    match send_ipc_request(&req)? {
+        IpcResponse::RamDiskStatus(status) => Ok(status),
+        other => Err(format!("unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn sync_ramdisk(mount_point: String, backup_dir: String) -> Result<RamDiskStatus, String> {
+    let req = IpcRequest::SyncRamDisk {
+        mount_point: PathBuf::from(mount_point),
+        backup_dir: PathBuf::from(backup_dir),
+    };
+    match send_ipc_request(&req)? {
+        IpcResponse::RamDiskStatus(status) => Ok(status),
+        other => Err(format!("unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+fn open_developer_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd.exe")
+            .args(["/C", "start", "ms-settings:developers"])
+            .spawn()
+            .map_err(|e| format!("failed to open Windows Developer Settings: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows Developer Settings is only available on Windows".to_string())
+    }
+}
+
+#[tauri::command]
+fn discover_installed_games() -> Vec<DiscoveredGame> {
+    use std::collections::HashSet;
+
+    let mut games: Vec<DiscoveredGame> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut steam_roots: Vec<PathBuf> = Vec::new();
+
+    // 1. Parse Steam libraryfolders.vdf if present
+    let default_vdf = PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf");
+    if let Ok(content) = std::fs::read_to_string(&default_vdf) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+                let val = rest.trim().trim_matches('"').replace("\\\\", "\\");
+                if !val.is_empty() {
+                    steam_roots.push(PathBuf::from(val));
+                }
+            }
+        }
+    }
+
+    // Also probe common SteamLibrary locations across all mounted drives
+    let disks = Disks::new_with_refreshed_list();
+    for disk in disks.list() {
+        let mount = disk.mount_point();
+        steam_roots.push(mount.join("SteamLibrary"));
+        steam_roots.push(mount.join("Steam"));
+        steam_roots.push(mount.join(r"Program Files (x86)\Steam"));
+    }
+
+    let mut seen_steam_common: HashSet<String> = HashSet::new();
+    for root in steam_roots {
+        let common = root.join("steamapps").join("common");
+        let key = common.to_string_lossy().to_ascii_lowercase();
+        if !seen_steam_common.insert(key) || !common.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&common) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case("Steamworks Shared")
+                    || name.eq_ignore_ascii_case("Steam Controller Configs")
+                {
+                    continue;
+                }
+                let path_str = path.to_string_lossy().into_owned();
+                if seen_paths.insert(path_str.to_ascii_lowercase()) {
+                    games.push(DiscoveredGame {
+                        name,
+                        root_path: path_str,
+                        launcher: "Steam".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Scan Epic Games manifests
+    let epic_manifests = PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    if epic_manifests.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&epic_manifests) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("item") {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let name = json.get("DisplayName").and_then(|v| v.as_str());
+                        let loc = json.get("InstallLocation").and_then(|v| v.as_str());
+                        if let (Some(name), Some(loc)) = (name, loc) {
+                            let loc_path = PathBuf::from(loc);
+                            if loc_path.is_dir() && seen_paths.insert(loc.to_ascii_lowercase()) {
+                                games.push(DiscoveredGame {
+                                    name: name.to_string(),
+                                    root_path: loc.to_string(),
+                                    launcher: "Epic Games".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    games.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    games
+}
+
+#[cfg(windows)]
+fn query_windows_drive_hardware() -> std::collections::HashMap<String, (String, String, String)> {
+    use std::collections::HashMap;
+    use std::os::windows::process::CommandExt;
+
+    let mut map = HashMap::new();
+    let ps_script = r#"
+$phys = @{}; Get-PhysicalDisk | ForEach-Object { $phys[$_.DeviceId] = $_ }
+Get-Partition | Where-Object { $_.DriveLetter } | ForEach-Object {
+  $d = Get-Disk -Number $_.DiskNumber -ErrorAction SilentlyContinue
+  $p = $phys["$($_.DiskNumber)"]
+  [PSCustomObject]@{
+    letter = "$($_.DriveLetter):"
+    media  = if ($p -and $p.MediaType) { "$($p.MediaType)" } else { "Unspecified" }
+    bus    = if ($d -and $d.BusType) { "$($d.BusType)" } elseif ($p -and $p.BusType) { "$($p.BusType)" } else { "Unknown" }
+    model  = if ($d -and $d.FriendlyName) { "$($d.FriendlyName)" } else { "" }
+  }
+} | ConvertTo-Json -Compress
+"#;
+
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output();
+
+    if let Ok(out) = output {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                let items = match val {
+                    serde_json::Value::Array(arr) => arr,
+                    obj @ serde_json::Value::Object(_) => vec![obj],
+                    _ => Vec::new(),
+                };
+                for item in items {
+                    if let Some(letter) = item.get("letter").and_then(|v| v.as_str()) {
+                        let media = item
+                            .get("media")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unspecified")
+                            .to_string();
+                        let bus = item
+                            .get("bus")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
+                        let model = item
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        map.insert(letter.to_ascii_uppercase(), (media, bus, model));
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+#[cfg(not(windows))]
+fn query_windows_drive_hardware() -> std::collections::HashMap<String, (String, String, String)> {
+    std::collections::HashMap::new()
+}
+
+#[tauri::command]
+fn get_storage_drives() -> Vec<StorageDriveInfo> {
+    let disks = Disks::new_with_refreshed_list();
+    let hw_map = query_windows_drive_hardware();
+    let mut out = Vec::new();
+
+    for disk in disks.list() {
+        if disk.total_space() == 0 {
+            continue;
+        }
+        let mount_point = disk.mount_point().to_string_lossy().into_owned();
+        let letter_key = mount_point.chars().take(2).collect::<String>().to_ascii_uppercase();
+
+        let fallback_kind = match disk.kind() {
+            DiskKind::SSD => "SSD",
+            DiskKind::HDD => "HDD",
+            DiskKind::Unknown(_) => "Unknown",
+        };
+
+        let (kind, bus_type, model) = if let Some((media, bus, model)) = hw_map.get(&letter_key) {
+            let resolved_kind = if media.eq_ignore_ascii_case("SSD") {
+                "SSD".to_string()
+            } else if media.eq_ignore_ascii_case("HDD") {
+                "HDD".to_string()
+            } else if bus.eq_ignore_ascii_case("NVMe") {
+                "SSD".to_string()
+            } else {
+                fallback_kind.to_string()
+            };
+            (resolved_kind, bus.clone(), model.clone())
+        } else {
+            (fallback_kind.to_string(), "Unknown".to_string(), String::new())
+        };
+
+        let bus_upper = bus_type.to_ascii_uppercase();
+        let is_usb = bus_upper.contains("USB");
+        let is_nvme = bus_upper.contains("NVME");
+        let is_sata = bus_upper.contains("SATA") || bus_upper.contains("ATA") || bus_upper.contains("RAID");
+
+        let hardware_label = match (kind.as_str(), is_nvme, is_usb, is_sata) {
+            ("SSD", true, _, _) => "NVMe SSD".to_string(),
+            ("SSD", _, true, _) => "USB SSD".to_string(),
+            ("SSD", _, _, true) => "SATA SSD".to_string(),
+            ("SSD", _, _, _) => format!("{bus_type} SSD"),
+            ("HDD", _, true, _) => "USB HDD".to_string(),
+            ("HDD", _, _, true) => "SATA HDD".to_string(),
+            ("HDD", _, _, _) => "HDD".to_string(),
+            (_, _, true, _) => "USB Drive".to_string(),
+            _ => format!("{bus_type} Drive"),
+        };
+
+        let speed_tier = match (kind.as_str(), is_nvme, is_usb) {
+            ("SSD", true, false) => 1,
+            ("SSD", false, false) => 2,
+            ("SSD", _, true) => 3,
+            ("HDD", _, false) => 4,
+            _ => 5,
+        };
+
+        out.push(StorageDriveInfo {
+            name: disk.name().to_string_lossy().into_owned(),
+            mount_point,
+            kind,
+            bus_type,
+            hardware_label,
+            model,
+            speed_tier,
+            file_system: disk.file_system().to_string_lossy().into_owned(),
+            total_bytes: disk.total_space(),
+            available_bytes: disk.available_space(),
+        });
+    }
+
+    out.sort_by_key(|d| (d.speed_tier, d.mount_point.clone()));
+    out
+}
+
+#[tauri::command]
+async fn benchmark_drive(target_dir: String) -> Result<DriveBenchmarkResult, String> {
+    tokio::task::spawn_blocking(move || {
+        const BENCH_SIZE_MB: u64 = 64;
+        const CHUNK_SIZE: usize = 1024 * 1024;
+        const ALIGN: usize = 4096;
+        let dir = PathBuf::from(&target_dir);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to prepare benchmark directory {}: {e}", dir.display()))?;
+
+        let temp_file = dir.join(format!("tierbolt_bench_{}.tmp", std::process::id()));
+
+        // 4096-byte aligned slice for FILE_FLAG_NO_BUFFERING on Windows
+        let mut raw_write = vec![0x5Au8; CHUNK_SIZE + ALIGN];
+        let write_offset = ALIGN - (raw_write.as_ptr() as usize % ALIGN);
+        let write_buf = &mut raw_write[write_offset..write_offset + CHUNK_SIZE];
+        write_buf.fill(0x5A);
+
+        let write_start = Instant::now();
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_NO_BUFFERING (0x20000000) | FILE_FLAG_WRITE_THROUGH (0x80000000)
+                opts.custom_flags(0x2000_0000 | 0x8000_0000);
+            }
+            let mut file = opts
+                .open(&temp_file)
+                .map_err(|e| format!("failed to create benchmark file: {e}"))?;
+            for _ in 0..BENCH_SIZE_MB {
+                if let Err(e) = file.write_all(write_buf) {
+                    let _ = std::fs::remove_file(&temp_file);
+        if dir.file_name().and_then(|n| n.to_str()) == Some("TierBoltBench") {
+            let _ = std::fs::remove_dir(&dir);
+        }
+                    return Err(format!("benchmark write error: {e}"));
+                }
+            }
+            if let Err(e) = file.sync_all() {
+                let _ = std::fs::remove_file(&temp_file);
+        if dir.file_name().and_then(|n| n.to_str()) == Some("TierBoltBench") {
+            let _ = std::fs::remove_dir(&dir);
+        }
+                return Err(format!("benchmark flush error: {e}"));
+            }
+        }
+        let write_secs = write_start.elapsed().as_secs_f64().max(0.001);
+        let write_mb_s = BENCH_SIZE_MB as f64 / write_secs;
+
+        let mut raw_read = vec![0u8; CHUNK_SIZE + ALIGN];
+        let read_offset = ALIGN - (raw_read.as_ptr() as usize % ALIGN);
+        let read_buf = &mut raw_read[read_offset..read_offset + CHUNK_SIZE];
+
+        let read_start = Instant::now();
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_NO_BUFFERING (0x20000000) bypasses Windows RAM Page Cache
+                opts.custom_flags(0x2000_0000);
+            }
+            let mut file = opts
+                .open(&temp_file)
+                .map_err(|e| format!("failed to open benchmark file for read: {e}"))?;
+            loop {
+                match file.read(read_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&temp_file);
+        if dir.file_name().and_then(|n| n.to_str()) == Some("TierBoltBench") {
+            let _ = std::fs::remove_dir(&dir);
+        }
+                        return Err(format!("benchmark read error: {e}"));
+                    }
+                }
+            }
+        }
+        let read_secs = read_start.elapsed().as_secs_f64().max(0.001);
+        let read_mb_s = BENCH_SIZE_MB as f64 / read_secs;
+
+        let _ = std::fs::remove_file(&temp_file);
+        if dir.file_name().and_then(|n| n.to_str()) == Some("TierBoltBench") {
+            let _ = std::fs::remove_dir(&dir);
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "benchmark_drive '{}': write={:.1} MB/s read={:.1} MB/s ({} MB)",
+                target_dir, write_mb_s, read_mb_s, BENCH_SIZE_MB
+            ),
+        );
+
+        Ok(DriveBenchmarkResult {
+            path: target_dir,
+            size_mb: BENCH_SIZE_MB,
+            write_mb_s,
+            read_mb_s,
+        })
+    })
+    .await
+    .map_err(|e| format!("benchmark task failed: {e}"))?
+}
+
+#[tauri::command]
+fn open_log_folder() -> Result<String, String> {
+    let path = log_file_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("explorer.exe")
+                .arg(dir)
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn validate_cache_integrity() -> Result<CacheValidationReport, String> {
+    let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+    let report = journal
+        .validate_active_entries()
+        .map_err(|e| e.to_string())?;
+    append_log(
+        "INFO",
+        &format!(
+            "validate_cache_integrity: checked={} healthy={} patched={} broken={} cleaned_bytes={}",
+            report.checked_count,
+            report.healthy_count,
+            report.patched_count,
+            report.broken_count,
+            report.cleaned_bytes
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+fn sync_watcher_state(
+    state: State<'_, AppState>,
+    projects: Vec<WatcherProjectInfo>,
+    ignored_roots: Option<Vec<String>>,
+    auto_boost_on_exit: bool,
+    ssd_cache_dir: String,
+    ssd_quota_bytes: u64,
+    lru_cooldown_hours: u64,
+) -> Result<(), String> {
+    let mut cfg = state
+        .watcher_config
+        .lock()
+        .map_err(|_| "watcher config lock poisoned".to_string())?;
+    cfg.projects = projects;
+    cfg.ignored_roots = ignored_roots.unwrap_or_default();
+    cfg.auto_boost_on_exit = auto_boost_on_exit;
+    cfg.ssd_cache_dir = PathBuf::from(ssd_cache_dir);
+    cfg.ssd_quota_bytes = ssd_quota_bytes;
+    cfg.lru_cooldown_hours = lru_cooldown_hours;
+    Ok(())
+}
+
+fn detect_game_root_from_exe(exe_path: &Path, ssd_cache_dir: &Path) -> Option<(String, PathBuf)> {
+    let exe_str = exe_path.to_string_lossy();
+    let exe_lower = exe_str.to_ascii_lowercase();
+
+    // Skip processes running from the SSD cache drive or Windows/system/temp folders
+    let ssd_prefix = ssd_cache_dir
+        .to_string_lossy()
+        .chars()
+        .take(2)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if (!ssd_prefix.is_empty() && exe_lower.starts_with(&ssd_prefix))
+        || exe_lower.contains("\\windows\\")
+        || exe_lower.contains("\\system32\\")
+        || exe_lower.contains("\\appdata\\")
+        || exe_lower.contains("\\temp\\")
+    {
+        return None;
+    }
+
+    // 1. Known launcher directory layouts (Steam, Epic, GOG, Xbox)
+    for marker in [
+        "\\steamapps\\common\\",
+        "\\epic games\\",
+        "\\gog games\\",
+        "\\xboxgames\\",
+    ] {
+        if let Some(pos) = exe_lower.find(marker) {
+            let after = &exe_str[pos + marker.len()..];
+            if let Some(game_folder) = after.split(['\\', '/']).next() {
+                if !game_folder.is_empty() {
+                    let root = format!("{}{}", &exe_str[..pos + marker.len()], game_folder);
+                    return Some((game_folder.to_string(), PathBuf::from(root)));
+                }
+            }
+        }
+    }
+
+    // 2. Standalone games (e.g. Wuthering Waves / PlayStone / HoYoPlay / custom HDD folders)
+    let skip_dirs = [
+        "binaries",
+        "win64",
+        "win32",
+        "engine",
+        "client",
+        "x64",
+        "x86",
+        "shipping",
+        "bin",
+    ];
+    let generic_containers = [
+        "games",
+        "program files",
+        "program files (x86)",
+        "playstone",
+        "hoyoplay",
+        "riot games",
+    ];
+
+    let mut cur = exe_path.parent()?;
+    for _ in 0..5 {
+        let name = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name_lower = name.to_ascii_lowercase();
+        if name.is_empty() || cur.parent().is_none() || generic_containers.contains(&name_lower.as_str()) {
+            break;
+        }
+        if !skip_dirs.contains(&name_lower.as_str()) {
+            let has_ue_paks = cur.join("Content").join("Paks").is_dir()
+                || cur.join("Client").join("Content").join("Paks").is_dir();
+            let has_unity_data = std::fs::read_dir(cur)
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .any(|e| e.file_name().to_string_lossy().ends_with("_Data"))
+                })
+                .unwrap_or(false);
+            if has_ue_paks || has_unity_data {
+                return Some((name.to_string(), cur.to_path_buf()));
+            }
+            if let Ok(assets) = scan_directory(cur, &ScanConfig::default()) {
+                if !assets.is_empty() {
+                    return Some((name.to_string(), cur.to_path_buf()));
+                }
+            }
+        }
+        cur = match cur.parent() {
+            Some(p) => p,
+            None => break,
+        };
+    }
+
+    None
+}
+
+fn spawn_in_app_watcher(app: tauri::AppHandle, watcher_config: Arc<Mutex<SharedWatcherConfig>>) {
+    std::thread::spawn(move || {
+        append_log("INFO", "In-app process watcher started (3s poll)");
+        let mut sys = System::new();
+        let mut active_projects: HashSet<String> = HashSet::new();
+        let mut pending_auto_boost: HashMap<String, WatcherProjectInfo> = HashMap::new();
+        let mut checked_non_game_exes: HashSet<String> = HashSet::new();
+
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+
+            let mut cfg_snapshot = match watcher_config.lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => continue,
+            };
+
+            let mut running_now: HashSet<String> = HashSet::new();
+            let mut newly_detected: Vec<(WatcherProjectInfo, usize)> = Vec::new();
+
+            for process in sys.processes().values() {
+                if let Some(exe_path) = process.exe() {
+                    let exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
+                    let mut matched_existing = false;
+                    for proj in &cfg_snapshot.projects {
+                        let root_lower = proj.root_path.to_ascii_lowercase();
+                        if !root_lower.is_empty() && exe_lower.starts_with(&root_lower) {
+                            running_now.insert(proj.id.clone());
+                            matched_existing = true;
+                        }
+                    }
+
+                    if !matched_existing && !checked_non_game_exes.contains(&exe_lower) {
+                        checked_non_game_exes.insert(exe_lower.clone());
+                        if let Some((game_name, root_dir)) =
+                            detect_game_root_from_exe(exe_path, &cfg_snapshot.ssd_cache_dir)
+                        {
+                            let root_str = root_dir.to_string_lossy().to_string();
+                            let root_lower = root_str.to_ascii_lowercase();
+                            let is_ignored = cfg_snapshot
+                                .ignored_roots
+                                .iter()
+                                .any(|ig| ig.to_ascii_lowercase() == root_lower);
+                            let already_known = cfg_snapshot
+                                .projects
+                                .iter()
+                                .any(|p| p.root_path.to_ascii_lowercase() == root_lower);
+
+                            if !is_ignored && !already_known {
+                                if let Ok(assets) = scan_directory(&root_dir, &ScanConfig::default()) {
+                                    if !assets.is_empty() {
+                                        let total_bytes: u64 =
+                                            assets.iter().map(|a| a.size_bytes).sum();
+                                        let asset_count = assets.len();
+                                        let new_id = format!("auto-{}", now_epoch_secs());
+                                        let info = WatcherProjectInfo {
+                                            id: new_id,
+                                            name: game_name,
+                                            root_path: root_str,
+                                            pinned: false,
+                                            on_hdd: true,
+                                            boosted_bytes: 0,
+                                            total_size_bytes: total_bytes,
+                                        };
+                                        newly_detected.push((info, asset_count));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let now = now_epoch_secs();
+
+            for (info, asset_count) in newly_detected {
+                append_log(
+                    "INFO",
+                    &format!(
+                        "Auto-detected running HDD game: {} at {} ({} assets, {} bytes)",
+                        info.name, info.root_path, asset_count, info.total_size_bytes
+                    ),
+                );
+                let _ = app.emit(
+                    "game-auto-added",
+                    GameAutoAddedEvent {
+                        id: info.id.clone(),
+                        name: info.name.clone(),
+                        root_path: info.root_path.clone(),
+                        total_size_bytes: info.total_size_bytes,
+                        asset_count,
+                        last_played_at: now,
+                    },
+                );
+                running_now.insert(info.id.clone());
+                pending_auto_boost.insert(info.id.clone(), info.clone());
+                if let Ok(mut guard) = watcher_config.lock() {
+                    if !guard
+                        .projects
+                        .iter()
+                        .any(|p| p.root_path.eq_ignore_ascii_case(&info.root_path))
+                    {
+                        guard.projects.push(info.clone());
+                    }
+                }
+                cfg_snapshot.projects.push(info);
+            }
+
+            // Newly started or active games
+            for proj in &cfg_snapshot.projects {
+                if running_now.contains(&proj.id) {
+                    if !active_projects.contains(&proj.id) {
+                        append_log(
+                            "INFO",
+                            &format!("Game started: {} ({})", proj.name, proj.root_path),
+                        );
+                        let _ = app.emit(
+                            "game-activity",
+                            GameActivityEvent {
+                                project_id: proj.id.clone(),
+                                status: "playing".to_string(),
+                                last_played_at: now,
+                            },
+                        );
+                        if proj.on_hdd && proj.boosted_bytes < proj.total_size_bytes {
+                            pending_auto_boost.insert(proj.id.clone(), proj.clone());
+                        }
+                    }
+                    if let Ok(db) = JournalDb::open(&journal_path()) {
+                        let _ = db.touch_last_accessed(Path::new(&proj.root_path), now);
+                    }
+                }
+            }
+
+            // Exited games -> wait for file locks to clear, validate integrity, then auto-boost if queued
+            let exited: Vec<String> = active_projects
+                .difference(&running_now)
+                .cloned()
+                .collect();
+
+            for proj_id in exited {
+                append_log("INFO", &format!("Game exited: {proj_id}"));
+                let _ = app.emit(
+                    "game-activity",
+                    GameActivityEvent {
+                        project_id: proj_id.clone(),
+                        status: "exited".to_string(),
+                        last_played_at: now,
+                    },
+                );
+
+                if let Some(proj) = pending_auto_boost.remove(&proj_id) {
+                    if cfg_snapshot.auto_boost_on_exit {
+                        std::thread::sleep(Duration::from_secs(10));
+                        if let Ok(db) = JournalDb::open(&journal_path()) {
+                            let _ = db.validate_active_entries();
+                        }
+                        match execute_boost_project(
+                            &app,
+                            proj.root_path.clone(),
+                            cfg_snapshot.ssd_cache_dir.to_string_lossy().to_string(),
+                            None,
+                            Some(cfg_snapshot.ssd_quota_bytes),
+                        ) {
+                            Ok(res) => {
+                                append_log(
+                                    "INFO",
+                                    &format!(
+                                        "Auto-copy on exit finished for {}: {}/{} bytes ({:.1}%)",
+                                        proj.name,
+                                        res.copied_bytes,
+                                        res.total_candidate_bytes,
+                                        res.coverage_pct
+                                    ),
+                                );
+                                let _ = app.emit(
+                                    "post-game-notification",
+                                    PostGameNotificationEvent {
+                                        project_id: proj.id,
+                                        project_name: proj.name,
+                                        copied_bytes: res.copied_bytes,
+                                        total_candidate_bytes: res.total_candidate_bytes,
+                                        coverage_pct: res.coverage_pct,
+                                        needs_more_quota: res.needs_more_quota,
+                                        recommended_quota_gb: res.recommended_quota_gb,
+                                        stopped_by_free_space: res.stopped_by_free_space_guardrail,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                append_log(
+                                    "ERROR",
+                                    &format!("Auto-copy on exit failed for {}: {err}", proj.name),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            active_projects = running_now;
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            spawn_in_app_watcher(app.handle().clone(), state.watcher_config.clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_info,
+            get_dashboard_stats,
+            get_storage_drives,
+            benchmark_drive,
+            check_symlink_privilege,
+            open_developer_settings,
+            discover_installed_games,
+            scan_folder,
+            boost_project,
+            restore_project,
+            compress_project,
+            validate_cache_integrity,
+            sync_watcher_state,
+            open_log_folder,
+            get_ramdisk_status,
+            mount_ramdisk,
+            unmount_ramdisk,
+            sync_ramdisk,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running TierBolt Tauri application");
+}

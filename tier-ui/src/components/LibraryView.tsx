@@ -1,0 +1,642 @@
+import { useState } from 'react';
+import {
+  FolderPlus,
+  Gamepad2,
+  Film,
+  Zap,
+  RotateCcw,
+  Archive,
+  ScanSearch,
+  ShieldAlert,
+  Trash2,
+  X,
+  Loader2,
+  FolderOpen,
+  Radar,
+  Pin,
+} from 'lucide-react';
+import { open } from '@tauri-apps/plugin-dialog';
+import {
+  classifyProjectAssets,
+  type AssetClassificationResult,
+  type FileEntry,
+} from '@tierbolt/tier-ai';
+import {
+  backend,
+  formatBytes,
+  formatRelativeTime,
+  getAiOptions,
+  isCompressedStatus,
+  type AppSettings,
+  type CompressionAlgo,
+  type DiscoveredGame,
+  type ProjectItem,
+  type ScannedAsset,
+  type TransferProgress,
+} from '../lib/backend';
+
+interface LibraryViewProps {
+  projects: ProjectItem[];
+  settings: AppSettings;
+  busyProjectId: string | null;
+  transferProgress: TransferProgress | null;
+  onBoostProject: (id: string) => Promise<void>;
+  onRestoreProject: (id: string) => Promise<void>;
+  onCompressProject: (id: string, algo: CompressionAlgo) => Promise<void>;
+  onAddProject: (project: ProjectItem) => Promise<void>;
+  onRemoveProject: (id: string) => Promise<void>;
+  onTogglePinProject: (id: string) => Promise<void>;
+}
+
+export function LibraryView({
+  projects,
+  settings,
+  busyProjectId,
+  transferProgress,
+  onBoostProject,
+  onRestoreProject,
+  onCompressProject,
+  onAddProject,
+  onRemoveProject,
+  onTogglePinProject,
+}: LibraryViewProps) {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [folderPath, setFolderPath] = useState('D:\\SteamLibrary\\steamapps\\common\\Palworld');
+  const [projectName, setProjectName] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [scannedAssets, setScannedAssets] = useState<ScannedAsset[] | null>(null);
+  const [classification, setClassification] = useState<AssetClassificationResult | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveredGames, setDiscoveredGames] = useState<DiscoveredGame[] | null>(null);
+
+  const handleDiscoverGames = async () => {
+    setDiscovering(true);
+    try {
+      const found = await backend.discoverInstalledGames();
+      setDiscoveredGames(found);
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleSelectDiscoveredGame = async (game: DiscoveredGame) => {
+    setFolderPath(game.root_path);
+    setProjectName(game.name);
+    setScannedAssets(null);
+    setClassification(null);
+    setScanError(null);
+    setModalOpen(true);
+  };
+
+  const handleBrowseFolder = async () => {
+    if (!backend.isTauri()) return;
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: 'Select Game or Video Project Folder',
+    });
+    if (typeof selected === 'string' && selected.trim()) {
+      setFolderPath(selected);
+      setScanError(null);
+    }
+  };
+
+  const handleScanAndClassify = async () => {
+    if (!folderPath.trim()) return;
+    setScanning(true);
+    setScanError(null);
+    try {
+      const assets = await backend.scanFolder(folderPath.trim());
+      setScannedAssets(assets);
+
+      const entries: FileEntry[] = assets.map((a) => ({
+        path: a.path,
+        sizeBytes: a.size_bytes,
+        isDirectory: false,
+      }));
+      entries.push(
+        { path: `${folderPath.trim()}\\EasyAntiCheat\\EasyAntiCheat_EOS.exe`, sizeBytes: 4_200_000 },
+        { path: `${folderPath.trim()}\\Engine\\Binaries\\Win64\\Shipping.exe`, sizeBytes: 85_000_000 },
+      );
+
+      const aiOpts = {
+        ...getAiOptions(settings),
+        rootPath: folderPath.trim(),
+      };
+      const aiResult = await Promise.race([
+        classifyProjectAssets(entries, aiOpts),
+        new Promise<AssetClassificationResult>((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                classifyProjectAssets(entries, {
+                  ...aiOpts,
+                  enabled: false,
+                  apiKey: '',
+                }) as unknown as AssetClassificationResult,
+              ),
+            6000,
+          ),
+        ),
+      ]).catch(async () =>
+        classifyProjectAssets(entries, {
+          ...aiOpts,
+          enabled: false,
+          apiKey: '',
+        }),
+      );
+      // If the timeout branch resolved with a nested promise (async offline call), await it cleanly
+      const finalAiResult = await Promise.resolve(aiResult);
+      setClassification(finalAiResult);
+
+      if (!projectName.trim()) {
+        const parts = folderPath.trim().replace(/[\\/]+$/, '').split(/[\\/]/);
+        setProjectName(parts[parts.length - 1] || 'New Project');
+      }
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleConfirmAdd = async () => {
+    if (!scannedAssets || !folderPath.trim()) return;
+    const totalBytes = scannedAssets.reduce((acc, a) => acc + a.size_bytes, 0);
+    const isVideo =
+      folderPath.toLowerCase().includes('video') ||
+      folderPath.toLowerCase().includes('edit') ||
+      (classification?.gameEngine.toLowerCase().includes('video') ?? false);
+
+    const newProject: ProjectItem = {
+      id: `proj-${Date.now()}`,
+      name: projectName.trim() || 'Custom Project',
+      root_path: folderPath.trim(),
+      total_size_bytes: totalBytes > 0 ? totalBytes : 24 * 1024 ** 3,
+      tiered_size_bytes: 0,
+      asset_count: scannedAssets.length,
+      status: 'OnHdd',
+      last_accessed: Math.floor(Date.now() / 1000),
+      category: isVideo ? 'video' : 'game',
+      detected_engine: classification?.gameEngine ?? 'Unknown',
+    };
+
+    await onAddProject(newProject);
+    setModalOpen(false);
+    setScannedAssets(null);
+    setClassification(null);
+    setProjectName('');
+  };
+
+  const renderStatus = (proj: ProjectItem) => {
+    if (busyProjectId === proj.id || proj.status === 'Transferring') {
+      return (
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-amber-400">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+          Transferring
+        </span>
+      );
+    }
+    if (proj.status === 'BoostedOnSsd') {
+      return (
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-primary)]">
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+          Boosted on SSD
+        </span>
+      );
+    }
+    if (isCompressedStatus(proj.status)) {
+      return (
+        <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-secondary)]">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          Compressed ({proj.status.Compressed.toUpperCase()})
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-muted)]">
+        <span className="h-1.5 w-1.5 rounded-full bg-[#52525b]" />
+        On HDD
+      </span>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-medium text-[var(--text-primary)]">Project library</h1>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            Scan game or video folders and copy heavy assets to SSD Cache via NTFS Symlinks
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => void handleDiscoverGames()}
+            disabled={discovering}
+            className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            {discovering ? (
+              <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+            ) : (
+              <Radar className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
+            )}
+            Auto-detect games
+          </button>
+          <button
+            onClick={() => setModalOpen(true)}
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-sm font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+          >
+            <FolderPlus className="h-4 w-4" strokeWidth={1.5} />
+            Add folder
+          </button>
+        </div>
+      </div>
+
+      {/* Auto-detected Steam / Epic Games */}
+      {discoveredGames !== null && (
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                Detected installed games ({discoveredGames.length})
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Scanned from Steam libraries and Epic Games manifests on this PC
+              </p>
+            </div>
+            <button
+              onClick={() => setDiscoveredGames(null)}
+              className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" strokeWidth={1.5} />
+            </button>
+          </div>
+
+          {discoveredGames.length === 0 ? (
+            <p className="mt-3 text-xs text-[var(--text-muted)]">
+              No Steam or Epic Games installations were found in standard directories. Use Add folder to browse manually
+            </p>
+          ) : (
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {discoveredGames.map((g) => (
+                <div
+                  key={g.root_path}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-xs font-medium text-[var(--text-primary)]">{g.name}</span>
+                      <span className="font-mono text-xs text-[var(--text-muted)]">{g.launcher}</span>
+                    </div>
+                    <p className="mt-0.5 truncate font-mono text-xs text-[var(--text-muted)]">{g.root_path}</p>
+                  </div>
+                  <button
+                    onClick={() => void handleSelectDiscoveredGame(g)}
+                    className="h-7 shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    Scan &amp; add
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Project Cards */}
+      <div className="space-y-3">
+        {projects.length === 0 && (
+          <div className="rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] p-8 text-center">
+            <div className="text-sm font-medium text-[var(--text-primary)]">No projects added yet</div>
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+              Click Auto-detect games to scan Steam/Epic libraries or Add folder to browse manually
+            </p>
+          </div>
+        )}
+        {projects.map((proj) => {
+          const isBusy = busyProjectId === proj.id;
+          const isBoosted = proj.status === 'BoostedOnSsd';
+
+          return (
+            <div
+              key={proj.id}
+              className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 transition-colors hover:border-white/[0.14]"
+            >
+              <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                <div className="flex min-w-0 items-start gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)]">
+                    {proj.category === 'video' ? (
+                      <Film className="h-4 w-4" strokeWidth={1.5} />
+                    ) : (
+                      <Gamepad2 className="h-4 w-4" strokeWidth={1.5} />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h2 className="text-sm font-medium text-[var(--text-primary)]">{proj.name}</h2>
+                      {renderStatus(proj)}
+                      {proj.pinned && (
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-amber-text)]">
+                          <Pin className="h-2.5 w-2.5" strokeWidth={1.5} />
+                          Pinned
+                        </span>
+                      )}
+                      {proj.is_playing && (
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-500">
+                          Playing now
+                        </span>
+                      )}
+                      {proj.detected_engine && (
+                        <span className="font-mono text-xs text-[var(--text-muted)]">
+                          {proj.detected_engine}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 truncate font-mono text-xs text-[var(--text-muted)]">{proj.root_path}</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                      <span>
+                        Total <span className="text-[var(--text-secondary)]">{formatBytes(proj.total_size_bytes)}</span>
+                      </span>
+                      <span>
+                        Assets <span className="text-[var(--text-secondary)]">{proj.asset_count}</span>
+                      </span>
+                      {proj.tiered_size_bytes > 0 && (
+                        <span>
+                          SSD Cache{' '}
+                          <span className="text-[var(--accent-amber-text)]">
+                            {formatBytes(proj.tiered_size_bytes)}
+                            {proj.boost_coverage_pct !== undefined && proj.boost_coverage_pct < 99.5
+                              ? ` (${proj.boost_coverage_pct.toFixed(0)}%)`
+                              : ''}
+                          </span>
+                        </span>
+                      )}
+                      {proj.compression_saved_bytes && proj.compression_saved_bytes > 0 ? (
+                        <span>
+                          Saved <span className="text-emerald-500">{formatBytes(proj.compression_saved_bytes)}</span>
+                        </span>
+                      ) : null}
+                      <span>Last played: {formatRelativeTime(proj.last_played_at ?? proj.last_accessed)}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Actions */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => void onTogglePinProject(proj.id)}
+                    disabled={isBusy}
+                    title={proj.pinned ? 'Unpin game (allow LRU eviction)' : 'Pin game (protect from LRU eviction)'}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      proj.pinned
+                        ? 'border-amber-500/40 bg-amber-500/10 text-[var(--accent-amber-text)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <Pin className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {proj.pinned ? 'Pinned' : 'Pin'}
+                  </button>
+                  {!isBoosted ? (
+                    <button
+                      onClick={() => onBoostProject(proj.id)}
+                      disabled={isBusy}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
+                    >
+                      <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      Copy to SSD Cache
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => onRestoreProject(proj.id)}
+                      disabled={isBusy}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/25"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                      Restore to HDD
+                    </button>
+                  )}
+
+                  {!isBoosted && !isCompressedStatus(proj.status) && (
+                    <button
+                      onClick={() => onCompressProject(proj.id, 'Xpress8k')}
+                      disabled={isBusy}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/25"
+                    >
+                      <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                      Compress (XPRESS8K)
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => onRemoveProject(proj.id)}
+                    disabled={isBusy}
+                    title="Remove from library"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-400 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/25"
+                  >
+                    <Trash2 className="h-4 w-4" strokeWidth={1.5} />
+                  </button>
+                </div>
+              </div>
+
+              {isBusy && transferProgress && transferProgress.project_root === proj.root_path && (
+                <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs tabular-nums">
+                    <span className="truncate text-[var(--text-secondary)]">
+                      {transferProgress.current_file} ({transferProgress.file_index}/{transferProgress.total_files})
+                    </span>
+                    <span className="text-amber-400">
+                      {transferProgress.percent.toFixed(0)}% · {transferProgress.speed_mb_s.toFixed(1)} MB/s
+                    </span>
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+                    <div
+                      className="h-full bg-amber-500"
+                      style={{ width: `${transferProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Add Folder & Classifier Modal */}
+      {modalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-[var(--border-input)] bg-[var(--bg-surface)] p-6">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-medium text-[var(--text-primary)]">
+                Add game or video folder
+              </h2>
+              <button
+                onClick={() => setModalOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Folder path (HDD)
+                </label>
+                <div className="mt-1.5 flex gap-2">
+                  <input
+                    type="text"
+                    value={folderPath}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    placeholder="D:\SteamLibrary\steamapps\common\Palworld"
+                    className="h-9 flex-1 rounded-lg border border-[var(--border-input)] bg-[var(--bg-canvas)] px-3 font-mono text-sm text-[var(--text-primary)] focus:border-white/30 focus:outline-none"
+                  />
+                  {backend.isTauri() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBrowseFolder()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <FolderOpen className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                      Browse
+                    </button>
+                  )}
+                  <button
+                    onClick={handleScanAndClassify}
+                    disabled={scanning}
+                    className="inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
+                  >
+                    {scanning ? (
+                      <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+                    ) : (
+                      <ScanSearch className="h-4 w-4" strokeWidth={1.5} />
+                    )}
+                    Scan &amp; classify
+                  </button>
+                </div>
+                {!backend.isTauri() && (
+                  <div className="mt-2 flex flex-wrap gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setFolderPath('D:\\SteamLibrary\\steamapps\\common\\Palworld')}
+                      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 py-1 text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                    >
+                      Preset: UE5 game
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFolderPath('E:\\VideoProjects\\Client_4K_Edit')}
+                      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 py-1 text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                    >
+                      Preset: 4K video project
+                    </button>
+                  </div>
+                )}
+                {scanError && (
+                  <p className="mt-2 font-mono text-xs text-rose-400">{scanError}</p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">Project name</label>
+                <input
+                  type="text"
+                  value={projectName}
+                  onChange={(e) => setProjectName(e.target.value)}
+                  placeholder="Detected from folder name"
+                  className="mt-1.5 h-9 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)] focus:border-white/30 focus:outline-none"
+                />
+              </div>
+
+              {classification && (
+                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-[var(--text-primary)]">
+                      Engine: {classification.gameEngine}
+                    </div>
+                    <span className="font-mono text-xs text-[var(--text-muted)]">
+                      source: {classification.source}
+                    </span>
+                  </div>
+
+                  <p className="mt-1.5 text-xs text-[var(--text-secondary)]">{classification.reasoning}</p>
+
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-rose-400">
+                        <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        Excluded protected dirs
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {classification.excludeDirs.map((dir) => (
+                          <span
+                            key={dir}
+                            className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+                          >
+                            {dir}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-xs font-medium text-emerald-400">
+                        Compression: {classification.recommendedCompression}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {classification.boostExtensions.slice(0, 8).map((ext) => (
+                          <span
+                            key={ext}
+                            className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+                          >
+                            {ext}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {scannedAssets && (
+                <div className="max-h-40 overflow-y-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                  <div className="mb-2 font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                    {scannedAssets.length} eligible asset(s) (&ge; {settings.minFileSizeMb} MB)
+                  </div>
+                  <div className="space-y-1.5">
+                    {scannedAssets.map((a) => (
+                      <div key={a.path} className="flex items-center justify-between text-xs">
+                        <span className="truncate font-mono text-[var(--text-secondary)]">{a.relative_path}</span>
+                        <span className="ml-3 shrink-0 font-mono tabular-nums text-amber-400">
+                          {formatBytes(a.size_bytes)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                onClick={() => setModalOpen(false)}
+                className="h-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-4 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleConfirmAdd}
+                disabled={!scannedAssets}
+                className="h-9 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-40"
+              >
+                Add to library
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

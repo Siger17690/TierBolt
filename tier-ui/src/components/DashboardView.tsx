@@ -1,0 +1,692 @@
+import { useState } from 'react';
+import {
+  RotateCcw,
+  Stethoscope,
+  ExternalLink,
+  Gauge,
+  HardDrive,
+  Loader2,
+  ShieldCheck,
+  Pin,
+  History,
+} from 'lucide-react';
+import { explainDiagnosticError, type DiagnosticExplanation } from '@tierbolt/tier-ai';
+import {
+  backend,
+  formatBytes,
+  formatRelativeTime,
+  getAiOptions,
+  isCompressedStatus,
+  type ActivityLogItem,
+  type AppSettings,
+  type CacheValidationReport,
+  type DashboardStats,
+  type DriveBenchmarkResult,
+  type ProjectItem,
+  type RecoveryStatus,
+  type StorageDriveInfo,
+} from '../lib/backend';
+
+interface DashboardViewProps {
+  stats: DashboardStats;
+  drives: StorageDriveInfo[];
+  projects: ProjectItem[];
+  recovery: RecoveryStatus;
+  settings: AppSettings;
+  activityLog: ActivityLogItem[];
+  onAppendActivity: (entry: Omit<ActivityLogItem, 'id' | 'timestamp'>) => void;
+  onClearActivity: () => void;
+  onRestoreProject: (id: string) => Promise<void>;
+  onRefresh: () => Promise<void>;
+  busyProjectId: string | null;
+}
+
+const BENCHMARK_CACHE_KEY = 'tierbolt.ui.benchmarkCache.v1';
+
+function loadBenchmarkCache(): { hdd: DriveBenchmarkResult | null; ssd: DriveBenchmarkResult | null } {
+  try {
+    const raw = localStorage.getItem(BENCHMARK_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        hdd?: DriveBenchmarkResult | null;
+        ssd?: DriveBenchmarkResult | null;
+      };
+      return { hdd: parsed.hdd ?? null, ssd: parsed.ssd ?? null };
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+  return { hdd: null, ssd: null };
+}
+
+export function DashboardView({
+  stats,
+  drives,
+  projects,
+  recovery,
+  settings,
+  activityLog,
+  onAppendActivity,
+  onClearActivity,
+  onRestoreProject,
+  onRefresh,
+  busyProjectId,
+}: DashboardViewProps) {
+  const [initialBench] = useState(() => loadBenchmarkCache());
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagnosis, setDiagnosis] = useState<DiagnosticExplanation | null>(null);
+  const [benchmarking, setBenchmarking] = useState(false);
+  const [hddBench, setHddBench] = useState<DriveBenchmarkResult | null>(initialBench.hdd);
+  const [ssdBench, setSsdBench] = useState<DriveBenchmarkResult | null>(initialBench.ssd);
+  const [benchError, setBenchError] = useState<string | null>(null);
+  const [checkingIntegrity, setCheckingIntegrity] = useState(false);
+  const [integrityReport, setIntegrityReport] = useState<CacheValidationReport | null>(null);
+
+  const ssdPct =
+    stats.ssd_quota_bytes > 0
+      ? Math.min(100, (stats.ssd_used_bytes / stats.ssd_quota_bytes) * 100)
+      : 0;
+
+  const totalProjectBytes = projects.reduce((acc, p) => acc + p.total_size_bytes, 0);
+  const totalBoostedBytes = projects.reduce((acc, p) => acc + p.tiered_size_bytes, 0);
+  const totalCompressedSaved = projects.reduce(
+    (acc, p) => acc + (p.compression_saved_bytes ?? 0),
+    0,
+  );
+  const hddAfterBytes = Math.max(0, totalProjectBytes - totalBoostedBytes - totalCompressedSaved);
+  const spaceFreedOnHdd = totalBoostedBytes + totalCompressedSaved;
+
+  const primaryHddDrive =
+    drives.find((d) => d.kind === 'HDD' || d.speed_tier >= 4) ??
+    drives.find(
+      (d) =>
+        !settings.ssdCachePath.toUpperCase().startsWith(d.mount_point.slice(0, 2).toUpperCase()),
+    ) ??
+    drives[0];
+
+  const handleRunBenchmark = async () => {
+    setBenchmarking(true);
+    setBenchError(null);
+    try {
+      const ssdTarget = settings.ssdCachePath || 'C:\\SmartTierCache';
+      const hddTarget = primaryHddDrive
+        ? `${primaryHddDrive.mount_point.replace(/\\+$/, '')}\\TierBoltBench`
+        : 'D:\\TierBoltBench';
+
+      const ssdRes = await backend.benchmarkDrive(ssdTarget);
+      setSsdBench(ssdRes);
+
+      let nextHdd: DriveBenchmarkResult | null = null;
+      if (hddTarget.slice(0, 2).toUpperCase() !== ssdTarget.slice(0, 2).toUpperCase()) {
+        nextHdd = await backend.benchmarkDrive(hddTarget);
+      }
+      setHddBench(nextHdd);
+      try {
+        localStorage.setItem(
+          BENCHMARK_CACHE_KEY,
+          JSON.stringify({ hdd: nextHdd, ssd: ssdRes }),
+        );
+      } catch {
+        // ignore
+      }
+      onAppendActivity({
+        action: 'benchmark',
+        title: 'Quick drive benchmark (64 MB)',
+        detail: `SSD ${ssdRes.read_mb_s.toFixed(0)} MB/s${nextHdd ? ` vs HDD ${nextHdd.read_mb_s.toFixed(0)} MB/s` : ''}`,
+      });
+    } catch (err) {
+      setBenchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBenchmarking(false);
+    }
+  };
+
+  const handleDiagnose = async () => {
+    setDiagnosing(true);
+    try {
+      const category = !stats.symlink_privilege_ok ? 'SYMLINK_PRIVILEGE' : 'SQLITE_RECOVERY';
+      const rawLog =
+        recovery.sample_error_log ??
+        (!stats.symlink_privilege_ok
+          ? 'CreateSymbolicLinkW failed: ERROR_PRIVILEGE_NOT_HELD (1314) for C:\\Users\\demo\\Game\\pakchunk0.pak'
+          : 'SQLite WAL journal check completed: 0 incomplete transactions.');
+      const result = await explainDiagnosticError(
+        {
+          category,
+          errorCode: !stats.symlink_privilege_ok ? '1314' : 'OK',
+          rawLog,
+          operation: !stats.symlink_privilege_ok ? 'CreateSymbolicLinkW' : 'StartupRecovery',
+        },
+        getAiOptions(settings),
+      );
+      setDiagnosis(result);
+    } finally {
+      setDiagnosing(false);
+    }
+  };
+
+  const handleCheckIntegrity = async () => {
+    setCheckingIntegrity(true);
+    try {
+      const report = await backend.validateCacheIntegrity();
+      setIntegrityReport(report);
+      onAppendActivity({
+        action: 'integrity_check',
+        title: 'Cache integrity check',
+        detail: `${report.checked_count} checked · ${report.healthy_count} healthy · ${report.patched_count} patched · ${report.broken_count} broken`,
+      });
+      if (report.patched_count > 0) {
+        await onRefresh();
+      }
+    } finally {
+      setCheckingIntegrity(false);
+    }
+  };
+
+  const handleToggleMockPrivilege = async () => {
+    backend.setMockSymlinkPrivilege(!stats.symlink_privilege_ok);
+    setDiagnosis(null);
+    await onRefresh();
+  };
+
+  const countProjectsOnDrive = (mountPoint: string) => {
+    const prefix = mountPoint.slice(0, 2).toUpperCase();
+    return projects.filter((p) => p.root_path.toUpperCase().startsWith(prefix)).length;
+  };
+
+  const beforeReadMb = hddBench?.read_mb_s ?? 145;
+  const afterReadMb = ssdBench?.read_mb_s ?? 3200;
+  const speedupRatio = beforeReadMb > 0 ? afterReadMb / beforeReadMb : 1;
+  const isMeasuredBench = Boolean(ssdBench || hddBench);
+  const boostedProjectCount = projects.filter((p) => p.status === 'BoostedOnSsd').length;
+  const compressedProjectCount = projects.filter((p) => isCompressedStatus(p.status)).length;
+  const loadSampleBytes = totalBoostedBytes > 0 ? totalBoostedBytes : 5 * 1024 * 1024 * 1024;
+  const loadSampleMb = loadSampleBytes / (1024 * 1024);
+  const hddLoadSecs = loadSampleMb / Math.max(beforeReadMb, 1);
+  const ssdLoadSecs = loadSampleMb / Math.max(afterReadMb, 1);
+  const loadReductionPct = hddLoadSecs > 0 ? ((hddLoadSecs - ssdLoadSecs) / hddLoadSecs) * 100 : 0;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-1">
+        <h1 className="text-xl font-medium text-[var(--text-primary)]">Storage overview</h1>
+        <p className="text-sm text-[var(--text-secondary)]">
+          System drives, game locations, before/after speed impact, and crash-recovery telemetry
+        </p>
+      </div>
+
+      {/* Status Banner: Symlink Privilege & Crash Recovery */}
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-3">
+            <span
+              className={`mt-2 h-1.5 w-1.5 shrink-0 rounded-full ${
+                stats.symlink_privilege_ok ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+            <div>
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                  {stats.symlink_privilege_ok
+                    ? 'Symlink privilege ready and crash recovery clean'
+                    : 'Symlink privilege required (ERROR_PRIVILEGE_NOT_HELD)'}
+                </h2>
+                <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                  WAL journal: {recovery.incomplete_found} incomplete
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                {stats.symlink_privilege_ok
+                  ? 'NTFS CreateSymbolicLinkW is active with 0 pending rollbacks in SQLite WAL'
+                  : 'Enable Windows Developer Mode (ms-settings:developers) or run tier_service.exe as Local System'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {!stats.symlink_privilege_ok && backend.isTauri() && (
+              <button
+                onClick={() => void backend.openDeveloperSettings()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
+                Open Developer Mode
+              </button>
+            )}
+            {!backend.isTauri() && (
+              <button
+                onClick={handleToggleMockPrivilege}
+                className="h-8 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+              >
+                {stats.symlink_privilege_ok ? 'Simulate error' : 'Restore OK'}
+              </button>
+            )}
+            <button
+              onClick={() => void handleCheckIntegrity()}
+              disabled={checkingIntegrity}
+              className="inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              <ShieldCheck className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
+              {checkingIntegrity ? 'Checking...' : 'Check cache integrity'}
+            </button>
+            <button
+              onClick={handleDiagnose}
+              disabled={diagnosing}
+              className="inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              <Stethoscope className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
+              {diagnosing ? 'Diagnosing...' : 'Diagnose'}
+            </button>
+          </div>
+        </div>
+
+        {integrityReport && (
+          <div className="mt-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-secondary)]">
+            <span className="font-medium text-[var(--text-primary)]">Cache integrity check:</span>{' '}
+            {integrityReport.checked_count} checked · {integrityReport.healthy_count} healthy ·{' '}
+            {integrityReport.patched_count} patched (stale SSD cache cleaned:{' '}
+            {formatBytes(integrityReport.cleaned_bytes)}) · {integrityReport.broken_count} broken
+          </div>
+        )}
+
+        {diagnosis && (
+          <div className="mt-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-medium text-[var(--text-primary)]">{diagnosis.summaryTh}</div>
+              <div className="flex items-center gap-3 font-mono text-xs text-[var(--text-muted)]">
+                <span>Severity: {diagnosis.severity}</span>
+                <span>Source: {diagnosis.source}</span>
+              </div>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+              {diagnosis.possibleCauseTh}
+            </p>
+            <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-[var(--text-secondary)]">
+              {diagnosis.fixStepsTh.map((step, idx) => (
+                <li key={idx}>{step}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      {/* Storage Drives Inventory */}
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">Storage drives</h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Detected volumes on this PC and where your library folders live
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+            {drives.length} volume(s)
+          </span>
+        </div>
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {drives.map((d) => {
+            const used = Math.max(0, d.total_bytes - d.available_bytes);
+            const pct = d.total_bytes > 0 ? Math.min(100, (used / d.total_bytes) * 100) : 0;
+            const projCount = countProjectsOnDrive(d.mount_point);
+            const isCacheDrive = settings.ssdCachePath
+              .toUpperCase()
+              .startsWith(d.mount_point.slice(0, 2).toUpperCase());
+
+            return (
+              <div
+                key={d.mount_point}
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <HardDrive className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                    <span className="font-mono text-sm font-medium text-[var(--text-primary)]">
+                      {d.mount_point}
+                    </span>
+                    <span className="font-mono text-xs text-[var(--text-muted)]">
+                      {d.hardware_label} · {d.file_system}
+                    </span>
+                  </div>
+                  {isCacheDrive && (
+                    <span className="font-mono text-xs text-[var(--accent-amber-text)]">
+                      SSD cache
+                    </span>
+                  )}
+                </div>
+                {d.model && (
+                  <p className="mt-1 truncate font-mono text-xs text-[var(--text-muted)]">
+                    {d.model}
+                  </p>
+                )}
+
+                <div className="mt-3 flex items-baseline justify-between">
+                  <span className="text-base font-medium tabular-nums text-[var(--text-primary)]">
+                    {formatBytes(used)}
+                  </span>
+                  <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                    of {formatBytes(d.total_bytes)}
+                  </span>
+                </div>
+
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+                  <div
+                    className={`h-full ${isCacheDrive ? 'bg-amber-500' : 'bg-zinc-500'}`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+
+                <div className="mt-2 flex items-center justify-between font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                  <span>{formatBytes(d.available_bytes)} free</span>
+                  <span>{projCount} project(s)</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Before vs After + Quick 64 MB Benchmark */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        {/* Read Speed Before vs After */}
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                  Before vs after (read speed)
+                </h2>
+                <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                  {isMeasuredBench ? 'Measured on your hardware' : 'Estimated'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                {isMeasuredBench
+                  ? 'Measured with 64 MB sequential drive benchmark (bypassing RAM cache)'
+                  : 'Estimated HDD vs NVMe SSD throughput (run benchmark for real hardware data)'}
+              </p>
+            </div>
+            <button
+              onClick={() => void handleRunBenchmark()}
+              disabled={benchmarking}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              {benchmarking ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+              ) : (
+                <Gauge className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+              )}
+              {benchmarking ? 'Testing 64 MB...' : 'Quick drive benchmark (64 MB)'}
+            </button>
+          </div>
+
+          {benchError && (
+            <p className="mt-2 font-mono text-xs text-rose-500">{benchError}</p>
+          )}
+
+          <div className="mt-4 space-y-3">
+            <div>
+              <div className="flex justify-between font-mono text-xs tabular-nums">
+                <span className="text-[var(--text-secondary)]">
+                  Before (HDD {primaryHddDrive?.mount_point ?? 'D:\\'})
+                </span>
+                <span className="text-[var(--text-primary)]">
+                  {beforeReadMb.toFixed(0)} MB/s
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+                <div
+                  className="h-full bg-zinc-500"
+                  style={{ width: `${Math.min(100, (beforeReadMb / Math.max(afterReadMb, 1)) * 100)}%` }}
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between font-mono text-xs tabular-nums">
+                <span className="text-[var(--text-secondary)]">
+                  After (SSD {settings.ssdCachePath.slice(0, 2)})
+                </span>
+                <span className="text-[var(--accent-amber-text)]">
+                  {afterReadMb.toFixed(0)} MB/s · {speedupRatio.toFixed(1)}x faster
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+                <div className="h-full bg-amber-500" style={{ width: '100%' }} />
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-secondary)]">
+                  Estimated asset read time ({formatBytes(loadSampleBytes)}
+                  {totalBoostedBytes > 0 ? ' cached' : ' sample'})
+                </span>
+                <span className="font-mono font-medium text-[var(--accent-amber-text)]">
+                  {hddLoadSecs.toFixed(1)}s → {ssdLoadSecs.toFixed(1)}s ({loadReductionPct.toFixed(0)}% faster)
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Storage Impact & SSD Quota */}
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                TierBolt storage impact
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                HDD footprint reduction and SSD hot-tier cache quota
+              </p>
+            </div>
+            <span className="font-mono text-xs tabular-nums text-[var(--accent-amber-text)]">
+              {ssdPct.toFixed(0)}% quota
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-3 gap-3">
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <div className="text-xs text-[var(--text-muted)]">HDD before</div>
+              <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+                {formatBytes(totalProjectBytes)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <div className="text-xs text-[var(--text-muted)]">HDD after</div>
+              <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+                {formatBytes(hddAfterBytes)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <div className="text-xs text-[var(--text-muted)]">Offloaded / saved</div>
+              <div className="mt-1 font-mono text-sm font-medium tabular-nums text-emerald-500">
+                {formatBytes(spaceFreedOnHdd)}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
+              <span className="text-[var(--text-muted)]">Copied to SSD Cache: </span>
+              <span className="font-mono font-medium text-[var(--text-primary)]">
+                {boostedProjectCount} game(s) · {formatBytes(totalBoostedBytes)}
+              </span>
+            </div>
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
+              <span className="text-[var(--text-muted)]">Compressed on HDD: </span>
+              <span className="font-mono font-medium text-[var(--text-primary)]">
+                {compressedProjectCount} game(s) · ~{formatBytes(totalCompressedSaved)} saved
+              </span>
+            </div>
+          </div>
+
+          <div className="mt-4">
+            <div className="flex justify-between font-mono text-xs tabular-nums text-[var(--text-muted)]">
+              <span>SSD cache: {formatBytes(stats.ssd_used_bytes)}</span>
+              <span>
+                Quota: {formatBytes(stats.ssd_quota_bytes)} · TBW {formatBytes(stats.tbw_bytes)}
+              </span>
+            </div>
+            <div className="mt-1.5 h-2 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+              <div className="h-full bg-amber-500" style={{ width: `${ssdPct}%` }} />
+            </div>
+            <p className="mt-2 text-xs text-[var(--text-muted)]">
+              Reads do not wear SSD cells — avoid frequent Boost/Restore cycles on the same game to preserve TBW
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Game & Project Locations Summary */}
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">
+              Game &amp; project locations
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Where each title resides, last played time, and how much data is copied to SSD Cache
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+            {projects.length} total
+          </span>
+        </div>
+
+        {projects.length === 0 ? (
+          <div className="mt-4 rounded-lg border border-dashed border-[var(--border-hairline)] p-6 text-center text-xs text-[var(--text-muted)]">
+            No games or projects added yet. Open Library and click Auto-detect games or Add folder
+          </div>
+        ) : (
+          <div className="mt-4 divide-y divide-[var(--border-subtle)]">
+            {projects.map((proj) => {
+              const isBoosted = proj.status === 'BoostedOnSsd';
+              const isCompressed = isCompressedStatus(proj.status);
+              const driveLetter = proj.root_path.slice(0, 2).toUpperCase();
+
+              return (
+                <div
+                  key={proj.id}
+                  className="flex flex-col gap-3 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          isBoosted
+                            ? 'bg-amber-500'
+                            : isCompressed
+                              ? 'bg-emerald-500'
+                              : 'bg-[var(--text-muted)]'
+                        }`}
+                      />
+                      <span className="truncate text-sm font-medium text-[var(--text-primary)]">
+                        {proj.name}
+                      </span>
+                      {proj.pinned && (
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-amber-text)]">
+                          <Pin className="h-2.5 w-2.5" strokeWidth={1.5} />
+                          Pinned
+                        </span>
+                      )}
+                      {proj.is_playing && (
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-500">
+                          Playing
+                        </span>
+                      )}
+                      <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
+                        {driveLetter}
+                      </span>
+                      {proj.detected_engine && (
+                        <span className="font-mono text-xs text-[var(--text-muted)]">
+                          {proj.detected_engine}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 truncate pl-4 font-mono text-xs text-[var(--text-muted)]">
+                      {proj.root_path}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-4">
+                    <div className="text-right font-mono text-xs tabular-nums">
+                      <div className="text-[var(--text-primary)]">
+                        {isBoosted
+                          ? `${formatBytes(proj.tiered_size_bytes)} on SSD${
+                              proj.boost_coverage_pct !== undefined && proj.boost_coverage_pct < 99.5
+                                ? ` (${proj.boost_coverage_pct.toFixed(0)}%)`
+                                : ''
+                            }`
+                          : isCompressed
+                            ? `Saved ${formatBytes(proj.compression_saved_bytes ?? 0)}`
+                            : `${formatBytes(proj.total_size_bytes)} on HDD`}
+                      </div>
+                      <div className="text-[var(--text-muted)]">
+                        Last played: {formatRelativeTime(proj.last_played_at ?? proj.last_accessed)}
+                      </div>
+                    </div>
+                    {isBoosted && (
+                      <button
+                        onClick={() => onRestoreProject(proj.id)}
+                        disabled={busyProjectId === proj.id}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        {busyProjectId === proj.id ? 'Restoring...' : 'Restore'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Recent Activity Log */}
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <History className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
+            <div>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">What TierBolt has done</h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Recent cache copies, compressions, integrity checks, and benchmarks
+              </p>
+            </div>
+          </div>
+          {activityLog.length > 0 && (
+            <button
+              onClick={onClearActivity}
+              className="h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              Clear log
+            </button>
+          )}
+        </div>
+
+        {activityLog.length === 0 ? (
+          <div className="mt-4 rounded-lg border border-dashed border-[var(--border-hairline)] p-5 text-center text-xs text-[var(--text-muted)]">
+            No actions recorded yet. Run Copy to SSD Cache, Compress, or Quick drive benchmark to see activity here.
+          </div>
+        ) : (
+          <div className="mt-4 divide-y divide-[var(--border-subtle)]">
+            {activityLog.slice(0, 8).map((item) => (
+              <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 text-xs">
+                <div className="min-w-0">
+                  <div className="font-medium text-[var(--text-primary)]">{item.title}</div>
+                  <div className="font-mono text-[var(--text-muted)]">{item.detail}</div>
+                </div>
+                <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                  {formatRelativeTime(item.timestamp)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

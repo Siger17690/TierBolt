@@ -1,0 +1,919 @@
+import { invoke } from '@tauri-apps/api/core';
+import type { TierAiOptions } from '@tierbolt/tier-ai';
+
+export type CompressionAlgo = 'Xpress4k' | 'Xpress8k' | 'Xpress16k' | 'Lzx' | 'None';
+
+export type TierStatus =
+  | 'OnHdd'
+  | { Compressed: CompressionAlgo }
+  | 'BoostedOnSsd'
+  | 'Transferring';
+
+export interface DashboardStats {
+  hdd_total_bytes: number;
+  hdd_free_bytes: number;
+  ssd_quota_bytes: number;
+  ssd_used_bytes: number;
+  tbw_bytes: number;
+  active_boosted_projects: number;
+  symlink_privilege_ok: boolean;
+}
+
+export interface ScannedAsset {
+  path: string;
+  relative_path: string;
+  size_bytes: number;
+  extension: string;
+  status: TierStatus;
+}
+
+export interface ProjectItem {
+  id: string;
+  name: string;
+  root_path: string;
+  total_size_bytes: number;
+  tiered_size_bytes: number;
+  asset_count: number;
+  status: TierStatus;
+  last_accessed: number;
+  last_played_at?: number;
+  pinned?: boolean;
+  boost_coverage_pct?: number;
+  cache_status?: 'healthy' | 'patched' | 'broken' | 'modified';
+  is_playing?: boolean;
+  exe_name?: string | null;
+  category?: 'game' | 'video';
+  detected_engine?: string;
+  compression_saved_bytes?: number;
+}
+
+export interface BoostProjectResult {
+  boosted_count: number;
+  copied_bytes: number;
+  total_candidate_bytes: number;
+  coverage_pct: number;
+  skipped_due_to_quota_bytes: number;
+  needs_more_quota: boolean;
+  recommended_quota_gb: number;
+  stopped_by_free_space_guardrail: boolean;
+}
+
+export interface CacheValidationItem {
+  tx_id: string;
+  source_path: string;
+  target_path: string;
+  status: 'healthy' | 'patched_on_source' | 'broken_symlink' | 'target_modified';
+  cleaned_stale_bytes: number;
+}
+
+export interface CacheValidationReport {
+  checked_count: number;
+  healthy_count: number;
+  patched_count: number;
+  broken_count: number;
+  modified_count: number;
+  cleaned_bytes: number;
+  items: CacheValidationItem[];
+}
+
+export interface GameActivityEvent {
+  project_id: string;
+  status: 'playing' | 'exited';
+  last_played_at: number;
+}
+
+export interface GameAutoAddedEvent {
+  id: string;
+  name: string;
+  root_path: string;
+  total_size_bytes: number;
+  asset_count: number;
+  last_played_at: number;
+}
+
+const IGNORED_ROOTS_KEY = 'tierbolt.ui.ignoredRoots.v1';
+
+export function loadIgnoredRoots(): string[] {
+  try {
+    const raw = localStorage.getItem(IGNORED_ROOTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as string[];
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function addIgnoredRoot(rootPath: string): void {
+  const norm = rootPath.trim();
+  if (!norm) return;
+  const existing = loadIgnoredRoots();
+  if (existing.some((p) => p.toLowerCase() === norm.toLowerCase())) return;
+  try {
+    localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify([...existing, norm]));
+  } catch {
+    // ignore
+  }
+}
+
+export function removeIgnoredRoot(rootPath: string): void {
+  const norm = rootPath.trim().toLowerCase();
+  const filtered = loadIgnoredRoots().filter((p) => p.toLowerCase() !== norm);
+  try {
+    localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify(filtered));
+  } catch {
+    // ignore
+  }
+}
+
+export interface PostGameNotification {
+  project_id: string;
+  project_name: string;
+  copied_bytes: number;
+  total_candidate_bytes: number;
+  coverage_pct: number;
+  needs_more_quota: boolean;
+  recommended_quota_gb: number;
+  stopped_by_free_space: boolean;
+}
+
+export type ActivityActionType =
+  | 'copy_ssd'
+  | 'restore_hdd'
+  | 'compress'
+  | 'integrity_check'
+  | 'benchmark';
+
+export interface ActivityLogItem {
+  id: string;
+  timestamp: number;
+  action: ActivityActionType;
+  title: string;
+  detail: string;
+}
+
+const ACTIVITY_LOG_KEY = 'tierbolt.ui.activityLog.v1';
+
+export function loadActivityLog(): ActivityLogItem[] {
+  try {
+    const raw = localStorage.getItem(ACTIVITY_LOG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as ActivityLogItem[];
+    }
+  } catch {
+    // ignore corrupt log
+  }
+  return [];
+}
+
+export function appendActivityLog(
+  entry: Omit<ActivityLogItem, 'id' | 'timestamp'>,
+): ActivityLogItem[] {
+  const nextItem: ActivityLogItem = {
+    ...entry,
+    id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: Math.floor(Date.now() / 1000),
+  };
+  const updated = [nextItem, ...loadActivityLog()].slice(0, 20);
+  try {
+    localStorage.setItem(ACTIVITY_LOG_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore
+  }
+  return updated;
+}
+
+export function clearActivityLog(): ActivityLogItem[] {
+  try {
+    localStorage.removeItem(ACTIVITY_LOG_KEY);
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export interface RamDiskConfig {
+  mount_point: string;
+  size_mb: number;
+  target_shader_dir: string;
+  backup_dir: string;
+}
+
+export interface RamDiskStatus {
+  mounted: boolean;
+  mount_point: string | null;
+  size_mb: number;
+  used_mb: number;
+  system_ram_mb: number;
+  max_allowed_mb: number;
+  eligible: boolean;
+  last_synced_at: number | null;
+}
+
+export interface RecoveryStatus {
+  status: 'clean' | 'recovered' | 'warning';
+  incomplete_found: number;
+  rolled_back: number;
+  completed: number;
+  last_checked_at: number;
+  sample_error_log?: string;
+}
+
+export interface RuntimeInfo {
+  mode: 'portable' | 'installed';
+  service_connected: boolean;
+  journal_path: string;
+  symlink_privilege_ok: boolean;
+}
+
+export interface DiscoveredGame {
+  name: string;
+  root_path: string;
+  launcher: string;
+}
+
+export type ThemeMode = 'system' | 'dark' | 'light';
+
+export interface StorageDriveInfo {
+  name: string;
+  mount_point: string;
+  kind: 'SSD' | 'HDD' | 'Unknown' | string;
+  bus_type: string;
+  hardware_label: string;
+  model: string;
+  speed_tier: number;
+  file_system: string;
+  total_bytes: number;
+  available_bytes: number;
+}
+
+export interface DriveBenchmarkResult {
+  path: string;
+  size_mb: number;
+  write_mb_s: number;
+  read_mb_s: number;
+}
+
+export interface TransferProgress {
+  project_root: string;
+  current_file: string;
+  file_index: number;
+  total_files: number;
+  bytes_done: number;
+  total_bytes: number;
+  percent: number;
+  speed_mb_s: number;
+}
+
+export interface AppSettings {
+  ssdCachePath: string;
+  maxQuotaGb: number;
+  minFileSizeMb: number;
+  autoWatcherEnabled: boolean;
+  autoBoostOnExit: boolean;
+  lruCooldownHours: number;
+  whitelistExtensions: string[];
+  blacklistExtensions: string[];
+  blacklistDirs: string[];
+  aiEnabled: boolean;
+  geminiApiKey: string;
+  theme: ThemeMode;
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  ssdCachePath: 'C:\\SmartTierCache',
+  maxQuotaGb: 50,
+  minFileSizeMb: 100,
+  autoWatcherEnabled: true,
+  autoBoostOnExit: true,
+  lruCooldownHours: 72,
+  whitelistExtensions: [
+    '.pak', '.vpk', '.archive', '.ucas', '.utoc', '.cas',
+    '.ba2', '.bsa', '.big', '.pck', '.obb', '.bundle',
+    '.mp4', '.mov', '.mkv', '.mxf', '.braw', '.r3d', '.wav', '.avi',
+  ],
+  blacklistExtensions: [
+    '.exe', '.dll', '.sys', '.bat', '.cmd', '.ps1',
+    '.ini', '.cfg', '.json', '.xml', '.manifest',
+  ],
+  blacklistDirs: [
+    'EasyAntiCheat', 'BattlEye', 'Vanguard', 'GameGuard',
+    'Binaries', 'Engine', 'Redist', '_CommonRedist', '.git',
+  ],
+  aiEnabled: false,
+  geminiApiKey: '',
+  theme: 'system',
+};
+
+export function applyTheme(mode: ThemeMode): 'dark' | 'light' {
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const resolved: 'dark' | 'light' =
+    mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
+  if (typeof document !== 'undefined') {
+    document.documentElement.setAttribute('data-theme', resolved);
+  }
+  return resolved;
+}
+
+const SETTINGS_STORAGE_KEY = 'tierbolt.settings.v1';
+const PROJECTS_STORAGE_KEY = 'tierbolt.projects.v1';
+const TAURI_PROJECTS_STORAGE_KEY = 'tierbolt.tauri.projects.v1';
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function loadSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+export function saveSettings(settings: AppSettings): void {
+  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+}
+
+export function getAiOptions(settings?: AppSettings): TierAiOptions {
+  const s = settings ?? loadSettings();
+  return {
+    enabled: s.aiEnabled,
+    // Pass empty string instead of undefined so browser code never falls back to process.env
+    apiKey: s.geminiApiKey ?? '',
+  };
+}
+
+export function formatBytes(bytes: number, decimals = 1): string {
+  if (bytes <= 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const value = bytes / Math.pow(k, i);
+  return `${value.toFixed(i >= 2 ? decimals : 0)} ${sizes[i]}`;
+}
+
+export function formatRelativeTime(epochSec: number | null | undefined): string {
+  if (!epochSec) return 'Never';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
+  if (diff < 60) return 'Just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+export function isCompressedStatus(status: TierStatus): status is { Compressed: CompressionAlgo } {
+  return typeof status === 'object' && status !== null && 'Compressed' in status;
+}
+
+// --- Stateful Dev Mock Store (for browser dev without Tauri) ---
+
+const GB = 1024 ** 3;
+const TB = 1024 ** 4;
+
+const INITIAL_MOCK_PROJECTS: ProjectItem[] = [
+  {
+    id: 'cp2077',
+    name: 'Cyberpunk 2077',
+    root_path: 'D:\\SteamLibrary\\steamapps\\common\\Cyberpunk 2077',
+    total_size_bytes: 72.4 * GB,
+    tiered_size_bytes: 12.4 * GB,
+    asset_count: 14,
+    status: 'BoostedOnSsd',
+    last_accessed: Math.floor(Date.now() / 1000) - 1800,
+    exe_name: 'Cyberpunk2077.exe',
+    category: 'game',
+    detected_engine: 'REDengine 4',
+  },
+  {
+    id: 'wukong',
+    name: 'Black Myth: Wukong',
+    root_path: 'D:\\Games\\BlackMythWukong',
+    total_size_bytes: 118.2 * GB,
+    tiered_size_bytes: 0,
+    asset_count: 22,
+    status: { Compressed: 'Xpress8k' },
+    last_accessed: Math.floor(Date.now() / 1000) - 86400 * 3,
+    exe_name: 'b1-Win64-Shipping.exe',
+    category: 'game',
+    detected_engine: 'Unreal Engine 5',
+    compression_saved_bytes: 28.6 * GB,
+  },
+  {
+    id: 'doc-4k',
+    name: '4K Documentary Edit',
+    root_path: 'E:\\Projects\\4K_Doc_Edit',
+    total_size_bytes: 64.0 * GB,
+    tiered_size_bytes: 6.0 * GB,
+    asset_count: 9,
+    status: 'BoostedOnSsd',
+    last_accessed: Math.floor(Date.now() / 1000) - 5400,
+    exe_name: 'Resolve.exe',
+    category: 'video',
+    detected_engine: 'DaVinci Resolve Media',
+  },
+  {
+    id: 'cs2',
+    name: 'Counter-Strike 2',
+    root_path: 'D:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive',
+    total_size_bytes: 34.8 * GB,
+    tiered_size_bytes: 0,
+    asset_count: 11,
+    status: 'OnHdd',
+    last_accessed: Math.floor(Date.now() / 1000) - 86400 * 7,
+    exe_name: 'cs2.exe',
+    category: 'game',
+    detected_engine: 'Source 2',
+  },
+];
+
+let mockSymlinkOk = true;
+let mockTbwBytes = 42.6 * GB;
+let mockRamDisk: RamDiskStatus = {
+  mounted: false,
+  mount_point: null,
+  size_mb: 0,
+  used_mb: 0,
+  system_ram_mb: 32768,
+  max_allowed_mb: 4915, // 15% of 32 GB
+  eligible: true,
+  last_synced_at: Math.floor(Date.now() / 1000) - 7200,
+};
+
+function loadMockProjects(): ProjectItem[] {
+  const key = isTauriRuntime() ? TAURI_PROJECTS_STORAGE_KEY : PROJECTS_STORAGE_KEY;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return isTauriRuntime() ? [] : [...INITIAL_MOCK_PROJECTS];
+    return JSON.parse(raw) as ProjectItem[];
+  } catch {
+    return isTauriRuntime() ? [] : [...INITIAL_MOCK_PROJECTS];
+  }
+}
+
+function saveMockProjects(projects: ProjectItem[]): void {
+  const key = isTauriRuntime() ? TAURI_PROJECTS_STORAGE_KEY : PROJECTS_STORAGE_KEY;
+  localStorage.setItem(key, JSON.stringify(projects));
+}
+
+// --- Unified Backend API ---
+
+function buildScanConfig(settings: AppSettings) {
+  return {
+    min_size_bytes: settings.minFileSizeMb * 1024 * 1024,
+    whitelist_extensions: settings.whitelistExtensions,
+    blacklist_extensions: settings.blacklistExtensions,
+    blacklist_dirs: settings.blacklistDirs,
+  };
+}
+
+export const backend = {
+  isTauri: isTauriRuntime,
+
+  async getRuntimeInfo(): Promise<RuntimeInfo> {
+    if (isTauriRuntime()) {
+      return invoke<RuntimeInfo>('get_runtime_info');
+    }
+    return {
+      mode: 'portable',
+      service_connected: false,
+      journal_path: 'Browser Mock',
+      symlink_privilege_ok: mockSymlinkOk,
+    };
+  },
+
+  async discoverInstalledGames(): Promise<DiscoveredGame[]> {
+    if (isTauriRuntime()) {
+      return invoke<DiscoveredGame[]>('discover_installed_games');
+    }
+    return [
+      {
+        name: 'Cyberpunk 2077',
+        root_path: 'D:\\SteamLibrary\\steamapps\\common\\Cyberpunk 2077',
+        launcher: 'Steam',
+      },
+    ];
+  },
+
+  async openDeveloperSettings(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('open_developer_settings');
+    }
+  },
+
+  async getDashboardStats(): Promise<DashboardStats> {
+    const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<DashboardStats>('get_dashboard_stats', {
+        ssdCachePath: settings.ssdCachePath,
+        ssdQuotaGb: settings.maxQuotaGb,
+      });
+    }
+    const projects = loadMockProjects();
+    const boosted = projects.filter((p) => p.status === 'BoostedOnSsd');
+    const ssdUsed = boosted.reduce((acc, p) => acc + p.tiered_size_bytes, 0);
+    return {
+      hdd_total_bytes: 2 * TB,
+      hdd_free_bytes: 820 * GB,
+      ssd_quota_bytes: settings.maxQuotaGb * GB,
+      ssd_used_bytes: ssdUsed,
+      tbw_bytes: mockTbwBytes,
+      active_boosted_projects: boosted.length,
+      symlink_privilege_ok: mockSymlinkOk,
+    };
+  },
+
+  async getStorageDrives(): Promise<StorageDriveInfo[]> {
+    if (isTauriRuntime()) {
+      return invoke<StorageDriveInfo[]>('get_storage_drives');
+    }
+    return [
+      {
+        name: 'System NVMe',
+        mount_point: 'C:\\',
+        kind: 'SSD',
+        bus_type: 'NVMe',
+        hardware_label: 'NVMe SSD',
+        model: 'Samsung SSD 980 PRO 1TB',
+        speed_tier: 1,
+        file_system: 'NTFS',
+        total_bytes: 500 * GB,
+        available_bytes: 210 * GB,
+      },
+      {
+        name: 'Games HDD',
+        mount_point: 'D:\\',
+        kind: 'HDD',
+        bus_type: 'SATA',
+        hardware_label: 'SATA HDD',
+        model: 'WDC WD20EZBX 2TB',
+        speed_tier: 4,
+        file_system: 'NTFS',
+        total_bytes: 2 * TB,
+        available_bytes: 820 * GB,
+      },
+      {
+        name: 'External USB SSD',
+        mount_point: 'E:\\',
+        kind: 'SSD',
+        bus_type: 'USB',
+        hardware_label: 'USB SSD',
+        model: 'SanDisk Extreme Portable SSD',
+        speed_tier: 3,
+        file_system: 'NTFS',
+        total_bytes: 1 * TB,
+        available_bytes: 410 * GB,
+      },
+    ];
+  },
+
+  async benchmarkDrive(targetDir: string): Promise<DriveBenchmarkResult> {
+    if (isTauriRuntime()) {
+      return invoke<DriveBenchmarkResult>('benchmark_drive', { targetDir });
+    }
+    await new Promise((r) => setTimeout(r, 350));
+    const isSsd = targetDir.toUpperCase().startsWith('C:');
+    return {
+      path: targetDir,
+      size_mb: 64,
+      write_mb_s: isSsd ? 1850 : 128,
+      read_mb_s: isSsd ? 3240 : 146,
+    };
+  },
+
+  async checkSymlinkPrivilege(): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('check_symlink_privilege');
+    }
+    return mockSymlinkOk;
+  },
+
+  setMockSymlinkPrivilege(ok: boolean): void {
+    mockSymlinkOk = ok;
+  },
+
+  async getRecoveryStatus(): Promise<RecoveryStatus> {
+    return {
+      status: 'clean',
+      incomplete_found: 0,
+      rolled_back: 0,
+      completed: 0,
+      last_checked_at: Math.floor(Date.now() / 1000),
+      sample_error_log: mockSymlinkOk
+        ? 'SQLite WAL journal verified: 0 incomplete transactions at startup.'
+        : 'CreateSymbolicLinkW failed with ERROR_PRIVILEGE_NOT_HELD (1314): A required privilege is not held by the client.',
+    };
+  },
+
+  async getProjects(): Promise<ProjectItem[]> {
+    return loadMockProjects();
+  },
+
+  async scanFolder(rootPath: string): Promise<ScannedAsset[]> {
+    const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<ScannedAsset[]>('scan_folder', {
+        root: rootPath,
+        config: buildScanConfig(settings),
+      });
+    }
+
+    const lower = rootPath.toLowerCase();
+    if (lower.includes('video') || lower.includes('edit') || lower.includes('premiere') || lower.includes('resolve')) {
+      return [
+        {
+          path: `${rootPath}\\Raw_Footage\\A001_C004.braw`,
+          relative_path: 'Raw_Footage\\A001_C004.braw',
+          size_bytes: 4.8 * GB,
+          extension: '.braw',
+          status: 'OnHdd',
+        },
+        {
+          path: `${rootPath}\\Raw_Footage\\A001_C005.braw`,
+          relative_path: 'Raw_Footage\\A001_C005.braw',
+          size_bytes: 3.6 * GB,
+          extension: '.braw',
+          status: 'OnHdd',
+        },
+        {
+          path: `${rootPath}\\Proxies\\Scene01_4K.mov`,
+          relative_path: 'Proxies\\Scene01_4K.mov',
+          size_bytes: 1.9 * GB,
+          extension: '.mov',
+          status: 'OnHdd',
+        },
+        {
+          path: `${rootPath}\\Audio\\Master_Mix.wav`,
+          relative_path: 'Audio\\Master_Mix.wav',
+          size_bytes: 420 * 1024 * 1024,
+          extension: '.wav',
+          status: 'OnHdd',
+        },
+      ];
+    }
+
+    return [
+      {
+        path: `${rootPath}\\Game\\Content\\Paks\\pakchunk0-Windows.pak`,
+        relative_path: 'Game\\Content\\Paks\\pakchunk0-Windows.pak',
+        size_bytes: 8.4 * GB,
+        extension: '.pak',
+        status: 'OnHdd',
+      },
+      {
+        path: `${rootPath}\\Game\\Content\\Paks\\pakchunk1-Windows.ucas`,
+        relative_path: 'Game\\Content\\Paks\\pakchunk1-Windows.ucas',
+        size_bytes: 5.2 * GB,
+        extension: '.ucas',
+        status: 'OnHdd',
+      },
+      {
+        path: `${rootPath}\\Game\\Content\\Paks\\pakchunk1-Windows.utoc`,
+        relative_path: 'Game\\Content\\Paks\\pakchunk1-Windows.utoc',
+        size_bytes: 280 * 1024 * 1024,
+        extension: '.utoc',
+        status: 'OnHdd',
+      },
+    ];
+  },
+
+  async addProject(project: ProjectItem): Promise<ProjectItem[]> {
+    const projects = loadMockProjects();
+    const updated = [project, ...projects.filter((p) => p.id !== project.id)];
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async removeProject(projectId: string): Promise<ProjectItem[]> {
+    const updated = loadMockProjects().filter((p) => p.id !== projectId);
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async togglePinProject(projectId: string): Promise<ProjectItem[]> {
+    const updated = loadMockProjects().map((p) =>
+      p.id === projectId ? { ...p, pinned: !p.pinned } : p,
+    );
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async validateCacheIntegrity(): Promise<CacheValidationReport> {
+    if (isTauriRuntime()) {
+      return invoke<CacheValidationReport>('validate_cache_integrity');
+    }
+    return {
+      checked_count: 0,
+      healthy_count: 0,
+      patched_count: 0,
+      broken_count: 0,
+      modified_count: 0,
+      cleaned_bytes: 0,
+      items: [],
+    };
+  },
+
+  async syncWatcherState(
+    projects: ProjectItem[],
+    settings: AppSettings,
+    drives: StorageDriveInfo[] = [],
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const payload = projects.map((p) => {
+      const rootLower = p.root_path.toLowerCase();
+      const matchedDrive = drives.find((d) =>
+        rootLower.startsWith(d.mount_point.toLowerCase()),
+      );
+      const onHdd = matchedDrive
+        ? matchedDrive.kind !== 'SSD'
+        : !rootLower.startsWith('c:');
+      return {
+        id: p.id,
+        name: p.name,
+        root_path: p.root_path,
+        pinned: Boolean(p.pinned),
+        on_hdd: onHdd,
+        boosted_bytes: Math.round(p.tiered_size_bytes || 0),
+        total_size_bytes: Math.round(p.total_size_bytes || 0),
+      };
+    });
+    await invoke('sync_watcher_state', {
+      projects: payload,
+      ignoredRoots: loadIgnoredRoots(),
+      autoBoostOnExit: settings.autoBoostOnExit ?? true,
+      ssdCacheDir: settings.ssdCachePath,
+      ssdQuotaBytes: Math.round(settings.maxQuotaGb * GB),
+      lruCooldownHours: settings.lruCooldownHours,
+    });
+  },
+
+  async openLogFolder(): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('open_log_folder');
+    }
+    return 'Browser mock mode (no disk log file)';
+  },
+
+  async boostProject(projectId: string): Promise<ProjectItem[]> {
+    const projects = loadMockProjects();
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return projects;
+
+    let boostBytes = target.tiered_size_bytes > 0
+      ? target.tiered_size_bytes
+      : Math.min(target.total_size_bytes * 0.35, 16 * GB);
+    let coveragePct = 100;
+
+    if (isTauriRuntime()) {
+      const settings = loadSettings();
+      const res = await invoke<BoostProjectResult>('boost_project', {
+        projectRoot: target.root_path,
+        ssdCacheRoot: settings.ssdCachePath,
+        config: buildScanConfig(settings),
+        quotaBytes: Math.round(settings.maxQuotaGb * GB),
+      });
+      boostBytes = res.copied_bytes;
+      coveragePct = res.coverage_pct;
+    } else {
+      await new Promise((r) => setTimeout(r, 650));
+    }
+
+    mockTbwBytes += boostBytes;
+
+    const updated = projects.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            status: boostBytes > 0 ? ('BoostedOnSsd' as TierStatus) : ('OnHdd' as TierStatus),
+            tiered_size_bytes: boostBytes,
+            boost_coverage_pct: coveragePct,
+            cache_status: 'healthy' as const,
+            last_accessed: Math.floor(Date.now() / 1000),
+          }
+        : p,
+    );
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async restoreProject(projectId: string): Promise<ProjectItem[]> {
+    const projects = loadMockProjects();
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return projects;
+
+    if (isTauriRuntime()) {
+      const settings = loadSettings();
+      await invoke('restore_project', {
+        projectRoot: target.root_path,
+        ssdCacheRoot: settings.ssdCachePath,
+        config: buildScanConfig(settings),
+      });
+    } else {
+      await new Promise((r) => setTimeout(r, 550));
+    }
+
+    const updated = projects.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            status: 'OnHdd' as TierStatus,
+            tiered_size_bytes: 0,
+            boost_coverage_pct: 0,
+            last_accessed: Math.floor(Date.now() / 1000),
+          }
+        : p,
+    );
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async compressProject(projectId: string, algo: CompressionAlgo): Promise<ProjectItem[]> {
+    const projects = loadMockProjects();
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return projects;
+
+    if (isTauriRuntime()) {
+      const settings = loadSettings();
+      await invoke('compress_project', {
+        projectRoot: target.root_path,
+        algo,
+        config: buildScanConfig(settings),
+      });
+    } else {
+      await new Promise((r) => setTimeout(r, 450));
+    }
+
+    const updated = projects.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            status: algo === 'None' ? ('OnHdd' as TierStatus) : ({ Compressed: algo } as TierStatus),
+            tiered_size_bytes: 0,
+            compression_saved_bytes: algo === 'None' ? 0 : p.total_size_bytes * 0.24,
+          }
+        : p,
+    );
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  async getRamDiskStatus(): Promise<RamDiskStatus> {
+    if (isTauriRuntime()) {
+      return invoke<RamDiskStatus>('get_ramdisk_status');
+    }
+    return { ...mockRamDisk };
+  },
+
+  async mountRamDisk(config: RamDiskConfig): Promise<RamDiskStatus> {
+    if (isTauriRuntime()) {
+      return invoke<RamDiskStatus>('mount_ramdisk', { config });
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    const clampedSize = Math.min(config.size_mb, mockRamDisk.max_allowed_mb);
+    mockRamDisk = {
+      ...mockRamDisk,
+      mounted: true,
+      mount_point: config.mount_point,
+      size_mb: clampedSize,
+      used_mb: Math.round(clampedSize * 0.18),
+      last_synced_at: Math.floor(Date.now() / 1000),
+    };
+    return { ...mockRamDisk };
+  },
+
+  async syncRamDisk(mountPoint: string, backupDir: string): Promise<RamDiskStatus> {
+    if (isTauriRuntime()) {
+      return invoke<RamDiskStatus>('sync_ramdisk', { mountPoint, backupDir });
+    }
+    await new Promise((r) => setTimeout(r, 400));
+    mockRamDisk = {
+      ...mockRamDisk,
+      last_synced_at: Math.floor(Date.now() / 1000),
+    };
+    return { ...mockRamDisk };
+  },
+
+  async unmountRamDisk(mountPoint: string, backupDir?: string): Promise<RamDiskStatus> {
+    if (isTauriRuntime()) {
+      return invoke<RamDiskStatus>('unmount_ramdisk', { mountPoint, backupDir });
+    }
+    await new Promise((r) => setTimeout(r, 400));
+    mockRamDisk = {
+      ...mockRamDisk,
+      mounted: false,
+      mount_point: null,
+      size_mb: 0,
+      used_mb: 0,
+      last_synced_at: Math.floor(Date.now() / 1000),
+    };
+    return { ...mockRamDisk };
+  },
+};

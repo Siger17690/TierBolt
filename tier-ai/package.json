@@ -1,0 +1,21 @@
+{
+  "name": "@tierbolt/tier-ai",
+  "version": "0.1.0",
+  "description": "Optional, Offline-First & BYOK Gemini API module for TierBolt (Smart Asset Classifier & Diagnostics Explainer)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "demo": "tsx src/demo.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^3.8.0",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,27 @@
+# Environment & API keys
+**/.env
+**/.env.local
+**/.env.*.local
+!**/.env.example
+
+# Rust / Cargo / Tauri build artifacts (including target/portable/)
+target/
+**/*.rs.bk
+
+# Node / TypeScript / Vite
+**/node_modules/
+**/dist/
+**/dist-ssr/
+*.tsbuildinfo
+
+# SQLite WAL & application logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.old
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini

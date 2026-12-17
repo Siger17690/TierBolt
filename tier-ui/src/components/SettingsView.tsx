@@ -1,0 +1,334 @@
+import { useState } from 'react';
+import { Save, KeyRound, Shield, Eye, EyeOff, Check, FolderOpen } from 'lucide-react';
+import { backend, type AppSettings, type ThemeMode } from '../lib/backend';
+
+interface SettingsViewProps {
+  settings: AppSettings;
+  onSaveSettings: (next: AppSettings) => void;
+}
+
+export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
+  const [draft, setDraft] = useState<AppSettings>({ ...settings });
+  const [showKey, setShowKey] = useState(false);
+  const [savedToast, setSavedToast] = useState(false);
+  const [whitelistInput, setWhitelistInput] = useState(settings.whitelistExtensions.join(', '));
+  const [blacklistExtInput, setBlacklistExtInput] = useState(settings.blacklistExtensions.join(', '));
+  const [blacklistDirInput, setBlacklistDirInput] = useState(settings.blacklistDirs.join(', '));
+
+  const parseCsv = (val: string) =>
+    val
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const handleSave = () => {
+    const next: AppSettings = {
+      ...draft,
+      whitelistExtensions: parseCsv(whitelistInput),
+      blacklistExtensions: parseCsv(blacklistExtInput),
+      blacklistDirs: parseCsv(blacklistDirInput),
+    };
+    onSaveSettings(next);
+    setSavedToast(true);
+    setTimeout(() => setSavedToast(false), 2000);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-medium text-[var(--text-primary)]">Settings and tiering rules</h1>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            Configure appearance, SSD cache limits, LRU cooldown, extension filters, and optional BYOK Gemini AI
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void backend.openLogFolder()}
+            className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <FolderOpen className="h-4 w-4" strokeWidth={1.5} />
+            Open log folder (tierbolt.log)
+          </button>
+          <button
+            onClick={handleSave}
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-sm font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)]"
+          >
+            {savedToast ? (
+              <Check className="h-4 w-4" strokeWidth={1.5} />
+            ) : (
+              <Save className="h-4 w-4" strokeWidth={1.5} />
+            )}
+            {savedToast ? 'Saved' : 'Save settings'}
+          </button>
+        </div>
+      </div>
+
+      {/* Appearance Theme */}
+      <div className="flex flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-sm font-medium text-[var(--text-primary)]">Appearance</h2>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+            Choose Light, Dark, or follow your Windows system theme automatically
+          </p>
+        </div>
+        <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
+          {(['system', 'dark', 'light'] as ThemeMode[]).map((mode) => {
+            const active = draft.theme === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setDraft({ ...draft, theme: mode })}
+                className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
+                  active
+                    ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {mode}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* SSD Cache & Thresholds */}
+      <div className="space-y-5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <h2 className="text-sm font-medium text-[var(--text-primary)]">Storage and LRU eviction</h2>
+
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">SSD cache directory</label>
+            <input
+              type="text"
+              value={draft.ssdCachePath}
+              onChange={(e) => setDraft({ ...draft, ssdCachePath: e.target.value })}
+              className="mt-1.5 h-9 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] px-3 font-mono text-sm text-[var(--text-primary)] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block font-mono text-xs font-medium tabular-nums text-[var(--text-secondary)]">
+              Minimum file size threshold ({draft.minFileSizeMb} MB)
+            </label>
+            <input
+              type="number"
+              min={10}
+              max={2048}
+              value={draft.minFileSizeMb}
+              onChange={(e) =>
+                setDraft({ ...draft, minFileSizeMb: Math.max(10, Number(e.target.value)) })
+              }
+              className="mt-1.5 h-9 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] px-3 font-mono text-sm tabular-nums text-[var(--text-primary)] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div>
+          <div className="flex justify-between text-xs font-medium text-[var(--text-secondary)]">
+            <span>Max SSD cache quota</span>
+            <span className="font-mono tabular-nums text-[var(--accent-amber-text)]">{draft.maxQuotaGb} GB</span>
+          </div>
+          <input
+            type="range"
+            min={10}
+            max={500}
+            step={5}
+            value={draft.maxQuotaGb}
+            onChange={(e) => setDraft({ ...draft, maxQuotaGb: Number(e.target.value) })}
+            className="mt-2 w-full accent-amber-500"
+          />
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            Per-game subfolders are stored under {draft.ssdCachePath}\&lt;Game&gt;. Copying stops automatically if the SSD drive has &lt; 15 GB free space.
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-4 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              Auto-copy HDD games to SSD Cache on exit
+            </div>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Detect games running from HDD, track Last Played, and copy heavy assets to SSD Cache after the game closes
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDraft({ ...draft, autoBoostOnExit: !draft.autoBoostOnExit })}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+              draft.autoBoostOnExit ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                draft.autoBoostOnExit ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex flex-col gap-4 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              Auto-watcher and LRU cooldown
+            </div>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Keep cached files on SSD after game exit until cooldown expires (default 72 hrs / 3 days) to reduce TBW wear
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <input
+              type="number"
+              min={1}
+              max={336}
+              value={draft.lruCooldownHours}
+              onChange={(e) =>
+                setDraft({ ...draft, lruCooldownHours: Math.max(1, Number(e.target.value)) })
+              }
+              className="h-8 w-20 rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] px-2.5 font-mono text-sm tabular-nums text-[var(--text-primary)] focus:outline-none"
+            />
+            <span className="text-xs text-[var(--text-muted)]">hrs</span>
+            <button
+              type="button"
+              onClick={() => setDraft({ ...draft, autoWatcherEnabled: !draft.autoWatcherEnabled })}
+              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                draft.autoWatcherEnabled ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                  draft.autoWatcherEnabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-secondary)]">
+          <span className="font-medium text-[var(--text-primary)]">SSD lifespan note:</span>{' '}
+          Reading game files on SSD causes virtually zero wear, while repeatedly boosting and evicting
+          the same files consumes TBW. Keep LRU cooldown at <span className="font-mono text-[var(--text-primary)]">48h+</span>{' '}
+          (avoid setting below 24h) to minimize SSD write wear.
+          {draft.lruCooldownHours < 24 && (
+            <span className="mt-1 block font-mono text-[var(--accent-amber-text)]">
+              Warning: Cooldown under 24h increases SSD write amplification.
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Whitelist / Blacklist Editor */}
+      <div className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <h2 className="text-sm font-medium text-[var(--text-primary)]">Whitelist and blacklist filters</h2>
+
+        <div>
+          <label className="block text-xs font-medium text-emerald-500">
+            Whitelist extensions (boostable heavy assets)
+          </label>
+          <textarea
+            rows={2}
+            value={whitelistInput}
+            onChange={(e) => setWhitelistInput(e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+          />
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <label className="block text-xs font-medium text-rose-500">
+              Blacklist extensions (never move or compress)
+            </label>
+            <textarea
+              rows={2}
+              value={blacklistExtInput}
+              onChange={(e) => setBlacklistExtInput(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-rose-500">
+              Protected directories (Anti-Cheat / Engine)
+            </label>
+            <textarea
+              rows={2}
+              value={blacklistDirInput}
+              onChange={(e) => setBlacklistDirInput(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Optional AI Assistant (BYOK) */}
+      <div className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-3">
+            <KeyRound className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.5} />
+            <div>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                Optional AI assistant (BYOK — Gemini API)
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Disabled by default so core tiering, compression, and recovery run 100% offline
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setDraft({ ...draft, aiEnabled: !draft.aiEnabled })}
+            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+              draft.aiEnabled ? 'bg-amber-500' : 'bg-[var(--bg-track)]'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                draft.aiEnabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-[var(--text-secondary)]">
+            Local GEMINI_API_KEY (stored only in device localStorage)
+          </label>
+          <div className="mt-1.5 flex gap-2">
+            <input
+              type={showKey ? 'text' : 'password'}
+              value={draft.geminiApiKey}
+              onChange={(e) => setDraft({ ...draft, geminiApiKey: e.target.value })}
+              placeholder="AIza..."
+              className="h-9 flex-1 rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] px-3 font-mono text-sm text-[var(--text-primary)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => setShowKey(!showKey)}
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+            >
+              {showKey ? (
+                <EyeOff className="h-4 w-4" strokeWidth={1.5} />
+              ) : (
+                <Eye className="h-4 w-4" strokeWidth={1.5} />
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-start gap-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-secondary)]">
+          <Shield className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" strokeWidth={1.5} />
+          <div>
+            <span className="font-medium text-[var(--text-primary)]">Privacy sanitization:</span> When enabled,{' '}
+            <code className="font-mono text-[var(--text-primary)]">sanitizeDirectoryTree</code> masks OS
+            usernames (<code className="font-mono text-[var(--text-primary)]">C:\Users\***</code>), strips
+            absolute roots, caps depth/payload, and sends only relative paths, extensions, and file
+            sizes with <code className="font-mono text-[var(--text-primary)]">store: false</code>.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
