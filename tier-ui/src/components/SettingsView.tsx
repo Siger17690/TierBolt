@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Save, KeyRound, Shield, Eye, EyeOff, Check, FolderOpen } from 'lucide-react';
-import { backend, formatBytes, type AppSettings, type ThemeMode } from '../lib/backend';
+import { applyFontSize, backend, formatBytes, type AppSettings, type ThemeMode } from '../lib/backend';
+import { t, type FontSize, type Language } from '../lib/i18n';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -38,9 +39,11 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-xl font-medium text-[var(--text-primary)]">Settings and tiering rules</h1>
+          <h1 className="text-xl font-medium text-[var(--text-primary)]">
+            {t(draft.language, 'set.title')}
+          </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Configure appearance, SSD cache limits, LRU cooldown, extension filters, and optional BYOK Gemini AI
+            {t(draft.language, 'set.subtitle')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -50,7 +53,7 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
             className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <FolderOpen className="h-4 w-4" strokeWidth={1.5} />
-            Open log folder (tierbolt.log)
+            {t(draft.language, 'set.openLogs')}
           </button>
           <button
             onClick={handleSave}
@@ -61,43 +64,125 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
             ) : (
               <Save className="h-4 w-4" strokeWidth={1.5} />
             )}
-            {savedToast ? 'Saved' : 'Save settings'}
+            {savedToast ? t(draft.language, 'set.saved') : t(draft.language, 'set.save')}
           </button>
         </div>
       </div>
 
-      {/* Appearance Theme */}
-      <div className="flex flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-sm font-medium text-[var(--text-primary)]">Appearance</h2>
-          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-            Choose Light, Dark, or follow your Windows system theme automatically
-          </p>
+      {/* Appearance, Language & Font Size */}
+      <div className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">
+              {t(draft.language, 'set.appearance')}
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              {t(draft.language, 'set.appearanceSub')}
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
+            {(['system', 'dark', 'light'] as ThemeMode[]).map((mode) => {
+              const active = draft.theme === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setDraft({ ...draft, theme: mode })}
+                  className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
+                    active
+                      ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {mode}
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
-          {(['system', 'dark', 'light'] as ThemeMode[]).map((mode) => {
-            const active = draft.theme === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setDraft({ ...draft, theme: mode })}
-                className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
-                  active
-                    ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {mode}
-              </button>
-            );
-          })}
+
+        <div className="flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">
+              {t(draft.language, 'set.language')}
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              {t(draft.language, 'set.languageSub')}
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
+            {([
+              { id: 'th', label: 'ไทย' },
+              { id: 'en', label: 'English' },
+            ] as { id: Language; label: string }[]).map((opt) => {
+              const active = (draft.language ?? 'th') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    const updated = { ...draft, language: opt.id };
+                    setDraft(updated);
+                    onSaveSettings(updated);
+                  }}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">
+              {t(draft.language, 'set.fontSize')}
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              {t(draft.language, 'set.fontSizeSub')}
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
+            {([
+              { id: 'sm', label: t(draft.language, 'set.fontSm') },
+              { id: 'md', label: t(draft.language, 'set.fontMd') },
+              { id: 'lg', label: t(draft.language, 'set.fontLg') },
+            ] as { id: FontSize; label: string }[]).map((opt) => {
+              const active = (draft.fontSize ?? 'md') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    const updated = { ...draft, fontSize: opt.id };
+                    setDraft(updated);
+                    applyFontSize(opt.id);
+                    onSaveSettings(updated);
+                  }}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
       {/* SSD Cache & Thresholds */}
       <div className="space-y-5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
-        <h2 className="text-sm font-medium text-[var(--text-primary)]">Storage and LRU eviction</h2>
+        <h2 className="text-sm font-medium text-[var(--text-primary)]">
+          {t(draft.language, 'set.storage')}
+        </h2>
 
         <div className="grid gap-4 md:grid-cols-2">
           <div>

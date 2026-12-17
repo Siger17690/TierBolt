@@ -200,11 +200,23 @@ export async function classifyProjectAssets(
       .map((e) => e.trim().toLowerCase())
       .filter((e) => e.startsWith('.') && !blockedExts.has(e));
 
+    const allowedCompression = new Set([
+      'XPRESS4K',
+      'XPRESS8K',
+      'XPRESS16K',
+      'LZX',
+      'NONE',
+    ]);
+    const safeCompression = allowedCompression.has(parsed.recommendedCompression)
+      ? parsed.recommendedCompression
+      : 'XPRESS8K';
+
     return {
       ...parsed,
       excludeDirs: safeExcludeDirs,
       boostExtensions:
         safeBoostExtensions.length > 0 ? safeBoostExtensions : ['.pak', '.ucas', '.mp4'],
+      recommendedCompression: safeCompression,
       source: 'gemini',
     };
   } catch {

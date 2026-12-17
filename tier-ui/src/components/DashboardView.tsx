@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Pin,
   History,
+  RefreshCw,
 } from 'lucide-react';
 import { explainDiagnosticError, type DiagnosticExplanation } from '@tierbolt/tier-ai';
 import {
@@ -27,6 +28,7 @@ import {
   type ShaderCacheEntry,
   type StorageDriveInfo,
 } from '../lib/backend';
+import { t } from '../lib/i18n';
 
 interface DashboardViewProps {
   stats: DashboardStats;
@@ -40,6 +42,7 @@ interface DashboardViewProps {
   onClearActivity: () => void;
   onRestoreProject: (id: string) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onRescanDrives: () => Promise<void>;
   busyProjectId: string | null;
 }
 
@@ -73,8 +76,10 @@ export function DashboardView({
   onClearActivity,
   onRestoreProject,
   onRefresh,
+  onRescanDrives,
   busyProjectId,
 }: DashboardViewProps) {
+  const [rescanningDrives, setRescanningDrives] = useState(false);
   const [initialBench] = useState(() => loadBenchmarkCache());
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagnosis, setDiagnosis] = useState<DiagnosticExplanation | null>(null);
@@ -151,7 +156,7 @@ export function DashboardView({
       const rawLog =
         recovery.sample_error_log ??
         (!stats.symlink_privilege_ok
-          ? 'CreateSymbolicLinkW failed: ERROR_PRIVILEGE_NOT_HELD (1314) for C:\\Users\\demo\\Game\\pakchunk0.pak'
+          ? 'CreateSymbolicLinkW failed: ERROR_PRIVILEGE_NOT_HELD (1314) for C:\\Users\\***\\Game\\pakchunk0.pak'
           : 'SQLite WAL journal check completed: 0 incomplete transactions.');
       const result = await explainDiagnosticError(
         {
@@ -212,9 +217,11 @@ export function DashboardView({
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-1">
-        <h1 className="text-xl font-medium text-[var(--text-primary)]">Storage overview</h1>
+        <h1 className="text-xl font-medium text-[var(--text-primary)]">
+          {t(settings.language, 'dash.title')}
+        </h1>
         <p className="text-sm text-[var(--text-secondary)]">
-          System drives, game locations, before/after speed impact, and crash-recovery telemetry
+          {t(settings.language, 'dash.subtitle')}
         </p>
       </div>
 
@@ -270,7 +277,9 @@ export function DashboardView({
               className="inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               <ShieldCheck className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
-              {checkingIntegrity ? 'Checking...' : 'Check cache integrity'}
+              {checkingIntegrity
+                ? t(settings.language, 'dash.checking')
+                : t(settings.language, 'dash.checkIntegrity')}
             </button>
             <button
               onClick={handleDiagnose}
@@ -278,7 +287,9 @@ export function DashboardView({
               className="inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               <Stethoscope className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
-              {diagnosing ? 'Diagnosing...' : 'Diagnose'}
+              {diagnosing
+                ? t(settings.language, 'dash.diagnosing')
+                : t(settings.language, 'dash.diagnose')}
             </button>
           </div>
         </div>
@@ -315,16 +326,37 @@ export function DashboardView({
 
       {/* Storage Drives Inventory */}
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-medium text-[var(--text-primary)]">Storage drives</h2>
+            <h2 className="text-sm font-medium text-[var(--text-primary)]">
+              {t(settings.language, 'dash.drivesTitle')}
+            </h2>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-              Detected volumes on this PC and where your library folders live
+              {t(settings.language, 'dash.drivesSub')}
             </p>
           </div>
-          <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
-            {drives.length} volume(s)
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+              {drives.length} volume(s)
+            </span>
+            <button
+              type="button"
+              disabled={rescanningDrives}
+              onClick={() => {
+                setRescanningDrives(true);
+                void onRescanDrives().finally(() => setRescanningDrives(false));
+              }}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${rescanningDrives ? 'animate-spin' : ''}`}
+                strokeWidth={1.5}
+              />
+              {rescanningDrives
+                ? t(settings.language, 'dash.rescanning')
+                : t(settings.language, 'dash.rescanDrives')}
+            </button>
+          </div>
         </div>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">

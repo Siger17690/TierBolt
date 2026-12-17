@@ -344,10 +344,10 @@ pub fn restore_file(journal: &JournalDb, src: &Path, dst: &Path) -> Result<Journ
     // 4. Atomically replace `src` (symlink or file) with `.tier_restore`
     replace_file_atomically(&restore_tmp, src)?;
 
-    // 5. Reclaim SSD cache file and mark COMPLETED
-    fs::remove_file(dst)?;
+    // 5. Mark COMPLETED & deactivate boost before reclaiming SSD cache file so transient remove errors never trigger rollback
     journal.update_state(&entry.tx_id, JournalState::Completed, None)?;
     journal.deactivate_boost(src)?;
+    let _ = fs::remove_file(dst);
 
     entry.state = JournalState::Completed;
     Ok(entry)

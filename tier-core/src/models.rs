@@ -184,7 +184,7 @@ impl Default for ScanConfig {
                 ".assets".into(),
                 ".unity3d".into(),
                 ".resource".into(),
-                ".dat".into(),
+                ".grp".into(),
                 // Video Editing Media
                 ".mp4".into(),
                 ".mov".into(),

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { TierAiOptions } from '@tierbolt/tier-ai';
+import type { FontSize, Language } from './i18n';
 
 export type CompressionAlgo = 'Xpress4k' | 'Xpress8k' | 'Xpress16k' | 'Lzx' | 'None';
 
@@ -304,6 +305,8 @@ export interface AppSettings {
   aiEnabled: boolean;
   geminiApiKey: string;
   theme: ThemeMode;
+  language: Language;
+  fontSize: FontSize;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -316,7 +319,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   whitelistExtensions: [
     '.pak', '.vpk', '.archive', '.ucas', '.utoc', '.cas',
     '.ba2', '.bsa', '.big', '.pck', '.obb', '.bundle',
-    '.assets', '.unity3d', '.resource', '.dat',
+    '.assets', '.unity3d', '.resource', '.grp',
     '.mp4', '.mov', '.mkv', '.mxf', '.braw', '.r3d', '.wav', '.avi',
   ],
   blacklistExtensions: [
@@ -330,7 +333,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   aiEnabled: false,
   geminiApiKey: '',
   theme: 'system',
+  language: 'th',
+  fontSize: 'md',
 };
+
+export function applyFontSize(size: FontSize | undefined): void {
+  if (typeof document === 'undefined') return;
+  const px = size === 'sm' ? '14px' : size === 'lg' ? '18px' : '16px';
+  document.documentElement.style.fontSize = px;
+}
 
 export function applyTheme(mode: ThemeMode): 'dark' | 'light' {
   const prefersDark =
@@ -617,9 +628,9 @@ export const backend = {
     };
   },
 
-  async getStorageDrives(): Promise<StorageDriveInfo[]> {
+  async getStorageDrives(forceRescan = false): Promise<StorageDriveInfo[]> {
     if (isTauriRuntime()) {
-      return invoke<StorageDriveInfo[]>('get_storage_drives');
+      return invoke<StorageDriveInfo[]>('get_storage_drives', { forceRescan });
     }
     return [
       {
@@ -924,6 +935,18 @@ export const backend = {
       return invoke<string>('open_log_folder');
     }
     return 'Browser mock mode (no disk log file)';
+  },
+
+  async minimizeToTray(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('minimize_to_tray');
+    }
+  },
+
+  async quitApp(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('quit_app');
+    }
   },
 
   async boostProject(projectId: string): Promise<ProjectItem[]> {

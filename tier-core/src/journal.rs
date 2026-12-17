@@ -71,6 +71,7 @@ impl JournalDb {
             "
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
+            PRAGMA busy_timeout=5000;
             PRAGMA foreign_keys=ON;
 
             CREATE TABLE IF NOT EXISTS journal_entries (
@@ -222,13 +223,17 @@ impl JournalDb {
 
             if is_patched {
                 let mut cleaned = 0u64;
+                let mut target_removed = !entry.target_path.exists();
                 if let Ok(tmeta) = fs::metadata(&entry.target_path) {
-                    cleaned = tmeta.len();
-                    if fs::remove_file(&entry.target_path).is_err() {
-                        cleaned = 0;
+                    let len = tmeta.len();
+                    if fs::remove_file(&entry.target_path).is_ok() {
+                        cleaned = len;
+                        target_removed = true;
                     }
                 }
-                self.mark_entry_inactive(&entry.tx_id)?;
+                if target_removed {
+                    self.mark_entry_inactive(&entry.tx_id)?;
+                }
                 report.patched_count += 1;
                 report.cleaned_bytes += cleaned;
                 report.items.push(CacheValidationItem {

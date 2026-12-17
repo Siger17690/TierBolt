@@ -145,8 +145,13 @@ export async function explainDiagnosticError(
       DiagnosticExplanation,
       'source'
     >;
+    const allowedSeverity = new Set(['low', 'medium', 'high', 'critical']);
+    const safeSeverity = allowedSeverity.has(parsed.severity)
+      ? parsed.severity
+      : 'medium';
     return {
       ...parsed,
+      severity: safeSeverity,
       source: 'gemini',
     };
   } catch {

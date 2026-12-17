@@ -433,62 +433,67 @@ fn get_runtime_info() -> RuntimeInfo {
 }
 
 #[tauri::command]
-fn get_dashboard_stats(
+async fn get_dashboard_stats(
     ssd_cache_path: Option<String>,
     ssd_quota_gb: Option<u64>,
 ) -> Result<DashboardStats, String> {
-    if let Ok(IpcResponse::DashboardStats(stats)) = send_ipc_request(&IpcRequest::GetDashboardStats)
-    {
-        return Ok(stats);
-    }
-
-    let disks = Disks::new_with_refreshed_list();
-    let cache_prefix = ssd_cache_path
-        .as_deref()
-        .unwrap_or("C:\\")
-        .chars()
-        .take(2)
-        .collect::<String>()
-        .to_ascii_lowercase();
-
-    let mut hdd_total_bytes: u64 = 0;
-    let mut hdd_free_bytes: u64 = 0;
-    for disk in disks.list() {
-        let mount = disk.mount_point().to_string_lossy().to_ascii_lowercase();
-        if !mount.starts_with(&cache_prefix) && disk.total_space() > 0 {
-            hdd_total_bytes += disk.total_space();
-            hdd_free_bytes += disk.available_space();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(IpcResponse::DashboardStats(stats)) =
+            send_ipc_request(&IpcRequest::GetDashboardStats)
+        {
+            return Ok(stats);
         }
-    }
-    // Single-drive machines: fall back to summing all mounted disks if no secondary drive exists
-    if hdd_total_bytes == 0 {
+
+        let disks = Disks::new_with_refreshed_list();
+        let cache_prefix = ssd_cache_path
+            .as_deref()
+            .unwrap_or("C:\\")
+            .chars()
+            .take(2)
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        let mut hdd_total_bytes: u64 = 0;
+        let mut hdd_free_bytes: u64 = 0;
         for disk in disks.list() {
-            hdd_total_bytes += disk.total_space();
-            hdd_free_bytes += disk.available_space();
+            let mount = disk.mount_point().to_string_lossy().to_ascii_lowercase();
+            if !mount.starts_with(&cache_prefix) && disk.total_space() > 0 {
+                hdd_total_bytes += disk.total_space();
+                hdd_free_bytes += disk.available_space();
+            }
         }
-    }
-
-    let jpath = journal_path();
-    let (ssd_used_bytes, active_boosted_projects) = match JournalDb::open(&jpath) {
-        Ok(db) => {
-            let used = db.total_boosted_bytes().unwrap_or(0);
-            let active = db.list_active_boosted().map(|v| v.len()).unwrap_or(0);
-            (used, active)
+        // Single-drive machines: fall back to summing all mounted disks if no secondary drive exists
+        if hdd_total_bytes == 0 {
+            for disk in disks.list() {
+                hdd_total_bytes += disk.total_space();
+                hdd_free_bytes += disk.available_space();
+            }
         }
-        Err(_) => (0, 0),
-    };
 
-    let ssd_quota_bytes = ssd_quota_gb.unwrap_or(50) * 1024 * 1024 * 1024;
+        let jpath = journal_path();
+        let (ssd_used_bytes, active_boosted_projects) = match JournalDb::open(&jpath) {
+            Ok(db) => {
+                let used = db.total_boosted_bytes().unwrap_or(0);
+                let active = db.list_active_boosted().map(|v| v.len()).unwrap_or(0);
+                (used, active)
+            }
+            Err(_) => (0, 0),
+        };
 
-    Ok(DashboardStats {
-        hdd_total_bytes,
-        hdd_free_bytes,
-        ssd_quota_bytes,
-        ssd_used_bytes,
-        tbw_bytes: ssd_used_bytes,
-        active_boosted_projects,
-        symlink_privilege_ok: core_check_symlink_privilege(),
+        let ssd_quota_bytes = ssd_quota_gb.unwrap_or(50) * 1024 * 1024 * 1024;
+
+        Ok(DashboardStats {
+            hdd_total_bytes,
+            hdd_free_bytes,
+            ssd_quota_bytes,
+            ssd_used_bytes,
+            tbw_bytes: ssd_used_bytes,
+            active_boosted_projects,
+            symlink_privilege_ok: core_check_symlink_privilege(),
+        })
     })
+    .await
+    .map_err(|e| format!("dashboard stats task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -501,8 +506,7 @@ fn check_symlink_privilege() -> Result<bool, String> {
     Ok(core_check_symlink_privilege())
 }
 
-#[tauri::command]
-fn scan_folder(root: String, config: Option<ScanConfig>) -> Result<Vec<ScannedAsset>, String> {
+fn scan_folder_sync(root: String, config: Option<ScanConfig>) -> Result<Vec<ScannedAsset>, String> {
     let scan_cfg = config.unwrap_or_default();
     let root_path = PathBuf::from(&root);
     validate_safe_path(&root_path).map_err(|e| e.to_string())?;
@@ -515,6 +519,13 @@ fn scan_folder(root: String, config: Option<ScanConfig>) -> Result<Vec<ScannedAs
     }
 
     scan_directory(&root_path, &scan_cfg).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn scan_folder(root: String, config: Option<ScanConfig>) -> Result<Vec<ScannedAsset>, String> {
+    tokio::task::spawn_blocking(move || scan_folder_sync(root, config))
+        .await
+        .map_err(|e| format!("scan_folder task failed: {e}"))?
 }
 
 fn emit_progress(
@@ -562,7 +573,7 @@ fn execute_boost_project(
     validate_safe_path(&root_path).map_err(|e| e.to_string())?;
     validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
     let game_cache_root = per_game_cache_root(&cache_base, &root_path);
-    let assets = scan_folder(project_root.clone(), Some(cfg))?;
+    let assets = scan_folder_sync(project_root.clone(), Some(cfg))?;
     let total_files = assets.len();
     let total_candidate_bytes: u64 = assets.iter().map(|a| a.size_bytes).sum();
     let started = Instant::now();
@@ -577,6 +588,7 @@ fn execute_boost_project(
     let mut copied_bytes = 0u64;
     let mut skipped_due_to_quota_bytes = 0u64;
     let mut stopped_by_free_space_guardrail = false;
+    let mut last_file_err: Option<String> = None;
 
     for (idx, asset) in assets.into_iter().enumerate() {
         // 15 GB minimum Windows free space guardrail
@@ -610,8 +622,15 @@ fn execute_boost_project(
 
         if send_ipc_request(&req).is_ok() {
             boosted_count += 1;
+        } else if let Err(err) = boost_file(&journal, &asset.path, &target_path) {
+            let msg = err.to_string();
+            append_log(
+                "WARN",
+                &format!("Skipping file '{}': {}", asset.path.display(), msg),
+            );
+            last_file_err = Some(msg);
+            continue;
         } else {
-            boost_file(&journal, &asset.path, &target_path).map_err(|e| e.to_string())?;
             boosted_count += 1;
         }
 
@@ -629,6 +648,12 @@ fn execute_boost_project(
             total_candidate_bytes,
             started,
         );
+    }
+
+    if boosted_count == 0 {
+        if let Some(err) = last_file_err {
+            return Err(err);
+        }
     }
 
     let coverage_pct = if total_candidate_bytes == 0 {
@@ -903,6 +928,10 @@ fn get_ramdisk_status() -> Result<RamDiskStatus, String> {
 
 #[tauri::command]
 fn mount_ramdisk(config: RamDiskConfig) -> Result<RamDiskStatus, String> {
+    validate_safe_path(&config.mount_point)
+        .and_then(|_| validate_safe_path(&config.backup_dir))
+        .and_then(|_| validate_safe_path(&config.target_shader_dir))
+        .map_err(|e| e.to_string())?;
     match send_ipc_request(&IpcRequest::MountRamDisk(config))? {
         IpcResponse::RamDiskStatus(status) => Ok(status),
         other => Err(format!("unexpected IPC response: {other:?}")),
@@ -911,9 +940,19 @@ fn mount_ramdisk(config: RamDiskConfig) -> Result<RamDiskStatus, String> {
 
 #[tauri::command]
 fn unmount_ramdisk(mount_point: String, backup_dir: Option<String>) -> Result<RamDiskStatus, String> {
+    let mp = PathBuf::from(mount_point);
+    validate_safe_path(&mp).map_err(|e| e.to_string())?;
+    let bd = match backup_dir {
+        Some(b) => {
+            let p = PathBuf::from(b);
+            validate_safe_path(&p).map_err(|e| e.to_string())?;
+            Some(p)
+        }
+        None => None,
+    };
     let req = IpcRequest::UnmountRamDisk {
-        mount_point: PathBuf::from(mount_point),
-        backup_dir: backup_dir.map(PathBuf::from),
+        mount_point: mp,
+        backup_dir: bd,
     };
     match send_ipc_request(&req)? {
         IpcResponse::RamDiskStatus(status) => Ok(status),
@@ -923,9 +962,14 @@ fn unmount_ramdisk(mount_point: String, backup_dir: Option<String>) -> Result<Ra
 
 #[tauri::command]
 fn sync_ramdisk(mount_point: String, backup_dir: String) -> Result<RamDiskStatus, String> {
+    let mp = PathBuf::from(mount_point);
+    let bd = PathBuf::from(backup_dir);
+    validate_safe_path(&mp)
+        .and_then(|_| validate_safe_path(&bd))
+        .map_err(|e| e.to_string())?;
     let req = IpcRequest::SyncRamDisk {
-        mount_point: PathBuf::from(mount_point),
-        backup_dir: PathBuf::from(backup_dir),
+        mount_point: mp,
+        backup_dir: bd,
     };
     match send_ipc_request(&req)? {
         IpcResponse::RamDiskStatus(status) => Ok(status),
@@ -1109,81 +1153,123 @@ fn query_windows_drive_hardware() -> std::collections::HashMap<String, (String, 
     std::collections::HashMap::new()
 }
 
-#[tauri::command]
-fn get_storage_drives() -> Vec<StorageDriveInfo> {
-    let disks = Disks::new_with_refreshed_list();
-    let hw_map = query_windows_drive_hardware();
-    let mut out = Vec::new();
+type DriveHwMap = std::collections::HashMap<String, (String, String, String)>;
 
-    for disk in disks.list() {
-        if disk.total_space() == 0 {
-            continue;
+fn cached_drive_hardware(mounted_letters: &[String], force_rescan: bool) -> DriveHwMap {
+    static DRIVE_HW_CACHE: Mutex<Option<(Vec<String>, DriveHwMap)>> = Mutex::new(None);
+    if !force_rescan {
+        if let Ok(guard) = DRIVE_HW_CACHE.lock() {
+            if let Some((ref cached_letters, ref cached_map)) = *guard {
+                if cached_letters.as_slice() == mounted_letters {
+                    return cached_map.clone();
+                }
+            }
         }
-        let mount_point = disk.mount_point().to_string_lossy().into_owned();
-        let letter_key = mount_point.chars().take(2).collect::<String>().to_ascii_uppercase();
-
-        let fallback_kind = match disk.kind() {
-            DiskKind::SSD => "SSD",
-            DiskKind::HDD => "HDD",
-            DiskKind::Unknown(_) => "Unknown",
-        };
-
-        let (kind, bus_type, model) = if let Some((media, bus, model)) = hw_map.get(&letter_key) {
-            let resolved_kind = if media.eq_ignore_ascii_case("SSD") {
-                "SSD".to_string()
-            } else if media.eq_ignore_ascii_case("HDD") {
-                "HDD".to_string()
-            } else if bus.eq_ignore_ascii_case("NVMe") {
-                "SSD".to_string()
-            } else {
-                fallback_kind.to_string()
-            };
-            (resolved_kind, bus.clone(), model.clone())
-        } else {
-            (fallback_kind.to_string(), "Unknown".to_string(), String::new())
-        };
-
-        let bus_upper = bus_type.to_ascii_uppercase();
-        let is_usb = bus_upper.contains("USB");
-        let is_nvme = bus_upper.contains("NVME");
-        let is_sata = bus_upper.contains("SATA") || bus_upper.contains("ATA") || bus_upper.contains("RAID");
-
-        let hardware_label = match (kind.as_str(), is_nvme, is_usb, is_sata) {
-            ("SSD", true, _, _) => "NVMe SSD".to_string(),
-            ("SSD", _, true, _) => "USB SSD".to_string(),
-            ("SSD", _, _, true) => "SATA SSD".to_string(),
-            ("SSD", _, _, _) => format!("{bus_type} SSD"),
-            ("HDD", _, true, _) => "USB HDD".to_string(),
-            ("HDD", _, _, true) => "SATA HDD".to_string(),
-            ("HDD", _, _, _) => "HDD".to_string(),
-            (_, _, true, _) => "USB Drive".to_string(),
-            _ => format!("{bus_type} Drive"),
-        };
-
-        let speed_tier = match (kind.as_str(), is_nvme, is_usb) {
-            ("SSD", true, false) => 1,
-            ("SSD", false, false) => 2,
-            ("SSD", _, true) => 3,
-            ("HDD", _, false) => 4,
-            _ => 5,
-        };
-
-        out.push(StorageDriveInfo {
-            name: disk.name().to_string_lossy().into_owned(),
-            mount_point,
-            kind,
-            bus_type,
-            hardware_label,
-            model,
-            speed_tier,
-            file_system: disk.file_system().to_string_lossy().into_owned(),
-            total_bytes: disk.total_space(),
-            available_bytes: disk.available_space(),
-        });
     }
+    let fresh = query_windows_drive_hardware();
+    if let Ok(mut guard) = DRIVE_HW_CACHE.lock() {
+        *guard = Some((mounted_letters.to_vec(), fresh.clone()));
+    }
+    fresh
+}
 
-    out.sort_by_key(|d| (d.speed_tier, d.mount_point.clone()));
-    out
+#[tauri::command]
+async fn get_storage_drives(force_rescan: Option<bool>) -> Result<Vec<StorageDriveInfo>, String> {
+    let rescan = force_rescan.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let disks = Disks::new_with_refreshed_list();
+        let mut mounted_letters: Vec<String> = disks
+            .list()
+            .iter()
+            .filter(|d| d.total_space() > 0)
+            .map(|d| {
+                d.mount_point()
+                    .to_string_lossy()
+                    .chars()
+                    .take(2)
+                    .collect::<String>()
+                    .to_ascii_uppercase()
+            })
+            .collect();
+        mounted_letters.sort();
+        mounted_letters.dedup();
+
+        let hw_map = cached_drive_hardware(&mounted_letters, rescan);
+        let mut out = Vec::new();
+
+        for disk in disks.list() {
+            if disk.total_space() == 0 {
+                continue;
+            }
+            let mount_point = disk.mount_point().to_string_lossy().into_owned();
+            let letter_key = mount_point.chars().take(2).collect::<String>().to_ascii_uppercase();
+
+            let fallback_kind = match disk.kind() {
+                DiskKind::SSD => "SSD",
+                DiskKind::HDD => "HDD",
+                DiskKind::Unknown(_) => "Unknown",
+            };
+
+            let (kind, bus_type, model) = if let Some((media, bus, model)) = hw_map.get(&letter_key) {
+                let resolved_kind = if media.eq_ignore_ascii_case("SSD") {
+                    "SSD".to_string()
+                } else if media.eq_ignore_ascii_case("HDD") {
+                    "HDD".to_string()
+                } else if bus.eq_ignore_ascii_case("NVMe") {
+                    "SSD".to_string()
+                } else {
+                    fallback_kind.to_string()
+                };
+                (resolved_kind, bus.clone(), model.clone())
+            } else {
+                (fallback_kind.to_string(), "Unknown".to_string(), String::new())
+            };
+
+            let bus_upper = bus_type.to_ascii_uppercase();
+            let is_usb = bus_upper.contains("USB");
+            let is_nvme = bus_upper.contains("NVME");
+            let is_sata =
+                bus_upper.contains("SATA") || bus_upper.contains("ATA") || bus_upper.contains("RAID");
+
+            let hardware_label = match (kind.as_str(), is_nvme, is_usb, is_sata) {
+                ("SSD", true, _, _) => "NVMe SSD".to_string(),
+                ("SSD", _, true, _) => "USB SSD".to_string(),
+                ("SSD", _, _, true) => "SATA SSD".to_string(),
+                ("SSD", _, _, _) => format!("{bus_type} SSD"),
+                ("HDD", _, true, _) => "USB HDD".to_string(),
+                ("HDD", _, _, true) => "SATA HDD".to_string(),
+                ("HDD", _, _, _) => "HDD".to_string(),
+                (_, _, true, _) => "USB Drive".to_string(),
+                _ => format!("{bus_type} Drive"),
+            };
+
+            let speed_tier = match (kind.as_str(), is_nvme, is_usb) {
+                ("SSD", true, false) => 1,
+                ("SSD", false, false) => 2,
+                ("SSD", _, true) => 3,
+                ("HDD", _, false) => 4,
+                _ => 5,
+            };
+
+            out.push(StorageDriveInfo {
+                name: disk.name().to_string_lossy().into_owned(),
+                mount_point,
+                kind,
+                bus_type,
+                hardware_label,
+                model,
+                speed_tier,
+                file_system: disk.file_system().to_string_lossy().into_owned(),
+                total_bytes: disk.total_space(),
+                available_bytes: disk.available_space(),
+            });
+        }
+
+        out.sort_by_key(|d| (d.speed_tier, d.mount_point.clone()));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("get_storage_drives task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1324,31 +1410,35 @@ pub struct RecoveryStatusPayload {
 }
 
 #[tauri::command]
-fn get_recovery_status() -> Result<RecoveryStatusPayload, String> {
-    let symlink_ok = core_check_symlink_privilege();
-    let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
-    let incomplete = journal.list_incomplete().map_err(|e| e.to_string())?;
-    let incomplete_found = incomplete.len();
-    let status = if !symlink_ok {
-        "warning"
-    } else if incomplete_found > 0 {
-        "recovered"
-    } else {
-        "clean"
-    };
-    let sample_error_log = if !symlink_ok {
-        "CreateSymbolicLinkW failed with ERROR_PRIVILEGE_NOT_HELD (1314): Enable Windows Developer Mode or run tier-service.exe as Local System.".to_string()
-    } else {
-        format!("SQLite WAL journal verified: {incomplete_found} incomplete transaction(s).")
-    };
-    Ok(RecoveryStatusPayload {
-        status: status.to_string(),
-        incomplete_found,
-        rolled_back: 0,
-        completed: 0,
-        last_checked_at: now_epoch_secs(),
-        sample_error_log,
+async fn get_recovery_status() -> Result<RecoveryStatusPayload, String> {
+    tokio::task::spawn_blocking(move || {
+        let symlink_ok = core_check_symlink_privilege();
+        let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+        let incomplete = journal.list_incomplete().map_err(|e| e.to_string())?;
+        let incomplete_found = incomplete.len();
+        let status = if !symlink_ok {
+            "warning"
+        } else if incomplete_found > 0 {
+            "recovered"
+        } else {
+            "clean"
+        };
+        let sample_error_log = if !symlink_ok {
+            "CreateSymbolicLinkW failed with ERROR_PRIVILEGE_NOT_HELD (1314): Enable Windows Developer Mode or run tier-service.exe as Local System.".to_string()
+        } else {
+            format!("SQLite WAL journal verified: {incomplete_found} incomplete transaction(s).")
+        };
+        Ok(RecoveryStatusPayload {
+            status: status.to_string(),
+            incomplete_found,
+            rolled_back: 0,
+            completed: 0,
+            last_checked_at: now_epoch_secs(),
+            sample_error_log,
+        })
     })
+    .await
+    .map_err(|e| format!("recovery status task failed: {e}"))?
 }
 
 fn is_allowed_ui_state_file(filename: &str) -> bool {
@@ -1392,10 +1482,13 @@ fn save_ui_state(filename: String, content: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn prewarm_project_to_ram(
+    state: State<'_, AppState>,
     project_root: String,
     config: Option<ScanConfig>,
 ) -> Result<PrewarmResult, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "prewarm")?;
     tokio::task::spawn_blocking(move || {
+        let _guard = op_guard;
         let root_path = PathBuf::from(&project_root);
         validate_safe_path(&root_path).map_err(|e| e.to_string())?;
         let cfg = config.unwrap_or_default();
@@ -1425,18 +1518,30 @@ async fn prewarm_project_to_ram(
         let mut buf = vec![0u8; 1024 * 1024];
 
         for asset in assets {
-            if bytes_warmed.saturating_add(asset.size_bytes) > budget {
+            if bytes_warmed >= budget {
                 skipped_due_to_ram_limit = true;
-                continue;
+                break;
             }
             if let Ok(mut f) = std::fs::File::open(&asset.path) {
-                while let Ok(n) = f.read(&mut buf) {
-                    if n == 0 {
-                        break;
+                let mut warmed_this_file = false;
+                while bytes_warmed < budget {
+                    let remaining = (budget - bytes_warmed) as usize;
+                    let to_read = buf.len().min(remaining);
+                    match f.read(&mut buf[..to_read]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            bytes_warmed = bytes_warmed.saturating_add(n as u64);
+                            warmed_this_file = true;
+                        }
+                        Err(_) => break,
                     }
-                    bytes_warmed = bytes_warmed.saturating_add(n as u64);
                 }
-                files_warmed += 1;
+                if warmed_this_file {
+                    files_warmed += 1;
+                }
+                if bytes_warmed >= budget {
+                    skipped_due_to_ram_limit = true;
+                }
             }
         }
 
@@ -1487,47 +1592,52 @@ fn shallow_dir_size(dir: &Path) -> u64 {
 }
 
 #[tauri::command]
-fn get_shader_cache_health() -> Vec<ShaderCacheEntry> {
-    let local_app = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+async fn get_shader_cache_health() -> Result<Vec<ShaderCacheEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        let local_app = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
 
-    let disks = Disks::new_with_refreshed_list();
-    let candidates = [
-        ("NVIDIA DXCache", local_app.join("NVIDIA").join("DXCache")),
-        ("NVIDIA GLCache", local_app.join("NVIDIA").join("GLCache")),
-        ("AMD DxCache", local_app.join("AMD").join("DxCache")),
-        ("DirectX Shader Cache", local_app.join("D3DSCache")),
-    ];
+        let disks = Disks::new_with_refreshed_list();
+        let candidates = [
+            ("NVIDIA DXCache", local_app.join("NVIDIA").join("DXCache")),
+            ("NVIDIA GLCache", local_app.join("NVIDIA").join("GLCache")),
+            ("AMD DxCache", local_app.join("AMD").join("DxCache")),
+            ("DirectX Shader Cache", local_app.join("D3DSCache")),
+        ];
 
-    candidates
-        .into_iter()
-        .map(|(name, path)| {
-            let exists = path.is_dir();
-            let size_bytes = if exists { shallow_dir_size(&path) } else { 0 };
-            let path_str = path.to_string_lossy().to_string();
-            let drive_letter = path_str.chars().take(2).collect::<String>().to_uppercase();
-            let on_ssd = disks
-                .list()
-                .iter()
-                .find(|d| {
-                    d.mount_point()
-                        .to_string_lossy()
-                        .to_uppercase()
-                        .starts_with(&drive_letter)
-                })
-                .map(|d| matches!(d.kind(), DiskKind::SSD))
-                .unwrap_or(true);
-            ShaderCacheEntry {
-                name: name.to_string(),
-                path: path_str,
-                exists,
-                size_bytes,
-                drive_letter,
-                on_ssd,
-            }
-        })
-        .collect()
+        let entries = candidates
+            .into_iter()
+            .map(|(name, path)| {
+                let exists = path.is_dir();
+                let size_bytes = if exists { shallow_dir_size(&path) } else { 0 };
+                let path_str = path.to_string_lossy().to_string();
+                let drive_letter = path_str.chars().take(2).collect::<String>().to_uppercase();
+                let on_ssd = disks
+                    .list()
+                    .iter()
+                    .find(|d| {
+                        d.mount_point()
+                            .to_string_lossy()
+                            .to_uppercase()
+                            .starts_with(&drive_letter)
+                    })
+                    .map(|d| matches!(d.kind(), DiskKind::SSD))
+                    .unwrap_or(true);
+                ShaderCacheEntry {
+                    name: name.to_string(),
+                    path: path_str,
+                    exists,
+                    size_bytes,
+                    drive_letter,
+                    on_ssd,
+                }
+            })
+            .collect();
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| format!("shader cache health task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1548,23 +1658,27 @@ fn open_log_folder() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn validate_cache_integrity() -> Result<CacheValidationReport, String> {
-    let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
-    let report = journal
-        .validate_active_entries()
-        .map_err(|e| e.to_string())?;
-    append_log(
-        "INFO",
-        &format!(
-            "validate_cache_integrity: checked={} healthy={} patched={} broken={} cleaned_bytes={}",
-            report.checked_count,
-            report.healthy_count,
-            report.patched_count,
-            report.broken_count,
-            report.cleaned_bytes
-        ),
-    );
-    Ok(report)
+async fn validate_cache_integrity() -> Result<CacheValidationReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+        let report = journal
+            .validate_active_entries()
+            .map_err(|e| e.to_string())?;
+        append_log(
+            "INFO",
+            &format!(
+                "validate_cache_integrity: checked={} healthy={} patched={} broken={} cleaned_bytes={}",
+                report.checked_count,
+                report.healthy_count,
+                report.patched_count,
+                report.broken_count,
+                report.cleaned_bytes
+            ),
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("validate_cache_integrity task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1578,6 +1692,8 @@ fn sync_watcher_state(
     ssd_quota_bytes: u64,
     lru_cooldown_hours: u64,
 ) -> Result<(), String> {
+    let cache_path = PathBuf::from(&ssd_cache_dir);
+    validate_safe_path(&cache_path).map_err(|e| e.to_string())?;
     let mut cfg = state
         .watcher_config
         .lock()
@@ -1586,7 +1702,7 @@ fn sync_watcher_state(
     cfg.ignored_roots = ignored_roots.unwrap_or_default();
     cfg.auto_watcher_enabled = auto_watcher_enabled.unwrap_or(true);
     cfg.auto_boost_on_exit = auto_boost_on_exit;
-    cfg.ssd_cache_dir = PathBuf::from(ssd_cache_dir);
+    cfg.ssd_cache_dir = cache_path;
     cfg.ssd_quota_bytes = ssd_quota_bytes;
     cfg.lru_cooldown_hours = lru_cooldown_hours;
     Ok(())
@@ -1746,6 +1862,7 @@ fn spawn_in_app_watcher(
             };
 
             if !cfg_snapshot.auto_watcher_enabled {
+                any_game_running.store(false, Ordering::Relaxed);
                 continue;
             }
 
@@ -2054,12 +2171,65 @@ fn spawn_in_app_watcher(
     });
 }
 
+#[tauri::command]
+fn minimize_to_tray(window: tauri::Window) {
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let open_item =
+                tauri::menu::MenuItem::with_id(app, "open", "Open TierBolt", true, None::<&str>)?;
+            let quit_item =
+                tauri::menu::MenuItem::with_id(app, "quit", "Quit TierBolt", true, None::<&str>)?;
+            let tray_menu = tauri::menu::Menu::with_items(app, &[&open_item, &quit_item])?;
+
+            let mut tray_builder = tauri::tray::TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("TierBolt — Smart Storage Tiering")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
             let state = app.state::<AppState>();
             spawn_in_app_watcher(
                 app.handle().clone(),
@@ -2068,6 +2238,12 @@ pub fn run() {
                 state.any_game_running.clone(),
             );
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.emit("close-requested", ());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_info,
@@ -2093,6 +2269,8 @@ pub fn run() {
             mount_ramdisk,
             unmount_ramdisk,
             sync_ramdisk,
+            minimize_to_tray,
+            quit_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TierBolt Tauri application");

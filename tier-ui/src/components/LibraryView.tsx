@@ -36,6 +36,7 @@ import {
   type ScannedAsset,
   type TransferProgress,
 } from '../lib/backend';
+import { t } from '../lib/i18n';
 
 interface LibraryViewProps {
   projects: ProjectItem[];
@@ -236,9 +237,11 @@ export function LibraryView({
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-xl font-medium text-[var(--text-primary)]">Project library</h1>
+          <h1 className="text-xl font-medium text-[var(--text-primary)]">
+            {t(settings.language, 'lib.title')}
+          </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Scan game or video folders and copy heavy assets to SSD Cache via NTFS Symlinks
+            {t(settings.language, 'lib.subtitle')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -252,14 +255,14 @@ export function LibraryView({
             ) : (
               <Radar className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
             )}
-            Auto-detect games
+            {t(settings.language, 'lib.autoDetect')}
           </button>
           <button
             onClick={() => setModalOpen(true)}
             className="inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 text-sm font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
           >
             <FolderPlus className="h-4 w-4" strokeWidth={1.5} />
-            Add folder
+            {t(settings.language, 'lib.addFolder')}
           </button>
         </div>
       </div>
@@ -438,7 +441,7 @@ export function LibraryView({
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                   >
                     <Flame className="h-3.5 w-3.5 text-[var(--accent-amber-text)]" strokeWidth={1.5} />
-                    Pre-warm RAM
+                    {t(settings.language, 'lib.prewarm')}
                   </button>
                   <button
                     onClick={() => void onTogglePinProject(proj.id)}
@@ -451,7 +454,7 @@ export function LibraryView({
                     }`}
                   >
                     <Pin className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    {proj.pinned ? 'Pinned' : 'Pin'}
+                    {proj.pinned ? t(settings.language, 'lib.pinned') : t(settings.language, 'lib.pin')}
                   </button>
                   {!isBoosted ? (
                     <button
@@ -460,7 +463,7 @@ export function LibraryView({
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      Copy to SSD Cache
+                      {t(settings.language, 'lib.copySsd')}
                     </button>
                   ) : (
                     <button
@@ -469,7 +472,7 @@ export function LibraryView({
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-                      Restore to HDD
+                      {t(settings.language, 'lib.restoreHdd')}
                     </button>
                   )}
 
@@ -480,7 +483,7 @@ export function LibraryView({
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-                      Compress (XPRESS8K)
+                      {t(settings.language, 'lib.compress')}
                     </button>
                   )}
 

@@ -38,9 +38,15 @@ pub fn validate_safe_path(path: &Path) -> Result<()> {
     if raw.trim().is_empty() {
         return Err(CoreError::InvalidState("path cannot be empty".to_string()));
     }
-    if raw.starts_with(r"\\") {
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
         return Err(CoreError::InvalidState(format!(
             "UNC and verbatim paths are not allowed: {}",
+            path.display()
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(CoreError::InvalidState(format!(
+            "relative paths are not allowed: {}",
             path.display()
         )));
     }
@@ -63,6 +69,7 @@ pub fn validate_safe_path(path: &Path) -> Result<()> {
             || normalized.ends_with("\\windows")
             || normalized.ends_with("\\system32")
             || normalized.ends_with("\\syswow64")
+            || normalized.ends_with("\\programdata\\microsoft")
         {
             return Err(CoreError::Blacklisted(path.to_path_buf()));
         }
@@ -327,6 +334,8 @@ mod tests {
         assert!(validate_safe_path(Path::new("")).is_err());
         assert!(validate_safe_path(Path::new(r"Z:\Games\..\Windows")).is_err());
         assert!(validate_safe_path(Path::new(r"\\server\share\game")).is_err());
+        assert!(validate_safe_path(Path::new("//server/share/game")).is_err());
+        assert!(validate_safe_path(Path::new("relative/game/path")).is_err());
         assert!(validate_safe_path(Path::new(r"\\?\C:\Games\Game")).is_err());
         assert!(validate_safe_path(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
         assert!(validate_safe_path(Path::new(r"C:\Windows")).is_err());

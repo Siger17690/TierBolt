@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   LayoutDashboard,
@@ -16,6 +16,7 @@ import {
 import {
   addIgnoredRoot,
   appendActivityLog,
+  applyFontSize,
   applyTheme,
   backend,
   clearActivityLog,
@@ -44,6 +45,7 @@ import { DashboardView } from './components/DashboardView';
 import { LibraryView } from './components/LibraryView';
 import { RamDiskView } from './components/RamDiskView';
 import { SettingsView } from './components/SettingsView';
+import { t } from './lib/i18n';
 
 type TabId = 'dashboard' | 'library' | 'ramdisk' | 'settings';
 
@@ -110,8 +112,10 @@ export default function App() {
   const [drives, setDrives] = useState<StorageDriveInfo[]>(initialCache.drives);
   const [shaderCache, setShaderCache] = useState<ShaderCacheEntry[]>([]);
   const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState<boolean>(() => !backend.isTauri());
   const [transferProgress, setTransferProgress] = useState<TransferProgress | null>(null);
   const [postGameNotice, setPostGameNotice] = useState<PostGameNotification | null>(null);
+  const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<ActivityLogItem[]>(() => loadActivityLog());
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -149,6 +153,10 @@ export default function App() {
       // ignore
     }
   }, [stats, projects, ramDisk, recovery, runtimeInfo, drives]);
+
+  useEffect(() => {
+    applyFontSize(settings.fontSize);
+  }, [settings.fontSize]);
 
   useEffect(() => {
     applyTheme(settings.theme);
@@ -191,7 +199,15 @@ export default function App() {
     }
   }, []);
 
-  const refreshForTab = useCallback(async (tab: TabId) => {
+  const lastTabRefreshRef = useRef<Record<string, number>>({});
+
+  const refreshForTab = useCallback(async (tab: TabId, force = false) => {
+    const now = Date.now();
+    const last = lastTabRefreshRef.current[tab] ?? 0;
+    if (!force && now - last < 15_000) {
+      return;
+    }
+    lastTabRefreshRef.current[tab] = now;
     try {
       if (tab === 'dashboard') {
         const [nextStats, nextProjects, nextRecovery, nextRuntime, nextDrives, nextShaders] = await Promise.all([
@@ -230,22 +246,25 @@ export default function App() {
 
   useEffect(() => {
     void (async () => {
-      const hydrated = await backend.hydrateFromDisk();
-      setProjects(hydrated.projects);
-      setSettings(hydrated.settings);
-      setActivityLog(hydrated.activityLog);
-      await refreshForTab(activeTab);
+      const hydratedData = await backend.hydrateFromDisk();
+      setProjects(hydratedData.projects);
+      setSettings(hydratedData.settings);
+      setActivityLog(hydratedData.activityLog);
+      setHydrated(true);
+      await refreshForTab(activeTab, true);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
+    if (!hydrated) return;
     void refreshForTab(activeTab);
-  }, [activeTab, refreshForTab]);
+  }, [activeTab, refreshForTab, hydrated]);
 
   useEffect(() => {
+    if (!hydrated) return;
     void backend.syncWatcherState(projects, settings, drives);
-  }, [projects, settings, drives]);
+  }, [projects, settings, drives, hydrated]);
 
   useEffect(() => {
     if (!backend.isTauri()) return;
@@ -266,6 +285,10 @@ export default function App() {
 
     register<TransferProgress>('transfer-progress', (payload) => {
       setTransferProgress(payload);
+    });
+
+    register<null>('close-requested', () => {
+      setCloseModalOpen(true);
     });
 
     register<GameActivityEvent>('game-activity', ({ project_id, status, last_played_at }) => {
@@ -471,11 +494,20 @@ export default function App() {
     void refreshAll();
   };
 
+  const handleRescanDrives = async () => {
+    try {
+      const nextDrives = await backend.getStorageDrives(true);
+      setDrives(nextDrives);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const navItems: { id: TabId; label: string; icon: typeof LayoutDashboard }[] = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'library', label: 'Library', icon: FolderKanban },
-    { id: 'ramdisk', label: 'RAMDisk', icon: MemoryStick },
-    { id: 'settings', label: 'Settings', icon: Settings },
+    { id: 'dashboard', label: t(settings.language, 'nav.dashboard'), icon: LayoutDashboard },
+    { id: 'library', label: t(settings.language, 'nav.library'), icon: FolderKanban },
+    { id: 'ramdisk', label: t(settings.language, 'nav.ramdisk'), icon: MemoryStick },
+    { id: 'settings', label: t(settings.language, 'nav.settings'), icon: Settings },
   ];
 
   const isTauri = backend.isTauri();
@@ -491,7 +523,9 @@ export default function App() {
           </div>
           <div>
             <div className="text-sm font-medium text-[var(--text-primary)]">TierBolt</div>
-            <div className="text-xs text-[var(--text-muted)]">Storage tiering</div>
+            <div className="text-xs text-[var(--text-muted)]">
+              {t(settings.language, 'sidebar.subtitle')}
+            </div>
           </div>
         </div>
 
@@ -521,7 +555,7 @@ export default function App() {
 
         <div className="mt-auto space-y-2 border-t border-[var(--border-hairline)] pt-4 text-xs">
           <div className="flex items-center justify-between px-2 text-[var(--text-muted)]">
-            <span>Runtime</span>
+            <span>{t(settings.language, 'sidebar.runtime')}</span>
             <span className="flex items-center gap-2 font-mono text-[var(--text-secondary)]">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${isTauri ? 'bg-emerald-500' : 'bg-amber-500'}`}
@@ -532,7 +566,7 @@ export default function App() {
             </span>
           </div>
           <div className="flex items-center justify-between px-2 text-[var(--text-muted)]">
-            <span>AI mode</span>
+            <span>{t(settings.language, 'sidebar.aiMode')}</span>
             <span className="flex items-center gap-2 font-mono text-[var(--text-secondary)]">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${isByokActive ? 'bg-emerald-500' : 'bg-[var(--text-muted)]'}`}
@@ -541,7 +575,7 @@ export default function App() {
             </span>
           </div>
           <div className="flex items-center justify-between px-2 text-[var(--text-muted)]">
-            <span>Theme</span>
+            <span>{t(settings.language, 'sidebar.theme')}</span>
             <button
               onClick={cycleTheme}
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
@@ -561,7 +595,7 @@ export default function App() {
             className="mt-2 flex h-8 w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
-            Refresh telemetry
+            {t(settings.language, 'sidebar.refresh')}
           </button>
         </div>
       </aside>
@@ -637,6 +671,7 @@ export default function App() {
               onClearActivity={handleClearActivity}
               onRestoreProject={handleRestoreProject}
               onRefresh={refreshAll}
+              onRescanDrives={handleRescanDrives}
               busyProjectId={busyProjectId}
             />
           )}
@@ -705,6 +740,54 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {/* Close Confirmation Modal */}
+      {closeModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="close-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[var(--border-input)] bg-[var(--bg-surface)] p-6 shadow-xl">
+            <h2 id="close-dialog-title" className="text-base font-medium text-[var(--text-primary)]">
+              {t(settings.language, 'close.title')}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+              {t(settings.language, 'close.desc')}
+            </p>
+            <div className="mt-5 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCloseModalOpen(false);
+                  void backend.minimizeToTray();
+                }}
+                className="h-9 w-full rounded-lg bg-[var(--btn-primary-bg)] px-4 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)]"
+              >
+                {t(settings.language, 'close.tray')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCloseModalOpen(false);
+                  void backend.quitApp();
+                }}
+                className="h-9 w-full rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 text-xs font-medium text-rose-500 transition-colors hover:bg-rose-500/20"
+              >
+                {t(settings.language, 'close.quit')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCloseModalOpen(false)}
+                className="h-9 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-4 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {t(settings.language, 'close.cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
