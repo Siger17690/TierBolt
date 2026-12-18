@@ -131,11 +131,11 @@ fn preflight_symlink_check(src_dir: &Path, dst_dir: &Path) -> Result<()> {
         return Err(CoreError::Io(err));
     }
 
-    let open_res = File::open(&probe_link);
+    let open_err = File::open(&probe_link).err();
     let _ = fs::remove_file(&probe_link);
     let _ = fs::remove_file(&probe_target);
 
-    if let Err(err) = open_res {
+    if let Some(err) = open_err {
         #[cfg(windows)]
         if err.raw_os_error() == Some(448) {
             return Err(CoreError::InvalidState(format!(

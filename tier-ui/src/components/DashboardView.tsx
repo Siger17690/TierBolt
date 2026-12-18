@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   RotateCcw,
   Stethoscope,
@@ -107,6 +107,18 @@ export function DashboardView({
     (safeActivityPage - 1) * PAGE_SIZE,
     safeActivityPage * PAGE_SIZE
   );
+
+  useEffect(() => {
+    if (projectsPage > projectsTotalPages) {
+      setProjectsPage(projectsTotalPages);
+    }
+  }, [projectsPage, projectsTotalPages]);
+
+  useEffect(() => {
+    if (activityPage > activityTotalPages) {
+      setActivityPage(activityTotalPages);
+    }
+  }, [activityPage, activityTotalPages]);
   const [integrityReport, setIntegrityReport] = useState<CacheValidationReport | null>(null);
 
   const ssdPct =
@@ -448,7 +460,7 @@ export function DashboardView({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-medium text-[var(--text-primary)]">
-                  Before vs after (read speed)
+                  {t(settings.language, 'dash.beforeAfterTitle')}
                 </h2>
                 <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                   {isMeasuredBench ? 'Measured on your hardware' : 'Estimated'}
@@ -470,7 +482,9 @@ export function DashboardView({
               ) : (
                 <Gauge className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
               )}
-              {benchmarking ? 'Testing 64 MB...' : 'Quick drive benchmark (64 MB)'}
+              {benchmarking
+                ? t(settings.language, 'dash.benchmarking')
+                : t(settings.language, 'dash.benchmarkBtn')}
             </button>
           </div>
 
@@ -529,10 +543,10 @@ export function DashboardView({
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-sm font-medium text-[var(--text-primary)]">
-                TierBolt storage impact
+                {t(settings.language, 'dash.impactTitle')}
               </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                HDD footprint reduction and SSD hot-tier cache quota
+                {t(settings.language, 'dash.impactSub')}
               </p>
             </div>
             <span className="font-mono text-xs tabular-nums text-[var(--accent-amber-text)]">
@@ -598,10 +612,10 @@ export function DashboardView({
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-sm font-medium text-[var(--text-primary)]">
-              Game &amp; project locations
+              {t(settings.language, 'dash.locationsTitle')}
             </h2>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-              Where each title resides, last played time, and how much data is copied to SSD Cache
+              {t(settings.language, 'dash.locationsSub')}
             </p>
           </div>
           <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
@@ -714,9 +728,11 @@ export function DashboardView({
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-medium text-[var(--text-primary)]">Shader cache health</h2>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                {t(settings.language, 'dash.shaderTitle')}
+              </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                GPU shader cache folders on your PC (keeping them on NVMe SSD with 10 GB+ limit reduces shader stutter)
+                {t(settings.language, 'dash.shaderSub')}
               </p>
             </div>
           </div>
@@ -751,9 +767,11 @@ export function DashboardView({
           <div className="flex items-center gap-2">
             <History className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.5} />
             <div>
-              <h2 className="text-sm font-medium text-[var(--text-primary)]">What TierBolt has done</h2>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                {t(settings.language, 'dash.activityTitle')}
+              </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                Recent cache copies, compressions, integrity checks, and benchmarks
+                {t(settings.language, 'dash.activitySub')}
               </p>
             </div>
           </div>
@@ -762,7 +780,7 @@ export function DashboardView({
               onClick={onClearActivity}
               className="h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              Clear log
+              {t(settings.language, 'dash.clearLog')}
             </button>
           )}
         </div>

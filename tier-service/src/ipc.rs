@@ -310,7 +310,7 @@ fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
     if d.is_empty() {
         return false;
     }
-    p == d || p.starts_with(&format!("{d}\\"))
+    p.starts_with(&format!("{d}\\"))
 }
 
 fn err_response(code: &str, message: String) -> IpcResponse {

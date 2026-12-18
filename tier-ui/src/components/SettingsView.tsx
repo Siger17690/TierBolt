@@ -17,6 +17,12 @@ export function SettingsView({ settings, ssdUsedBytes, onSaveSettings }: Setting
   useEffect(() => {
     void backend.getAutoStart().then(setAutoStart).catch(() => {});
   }, []);
+  useEffect(() => {
+    setDraft({ ...settings });
+    setWhitelistInput(settings.whitelistExtensions.join(', '));
+    setBlacklistExtInput(settings.blacklistExtensions.join(', '));
+    setBlacklistDirInput(settings.blacklistDirs.join(', '));
+  }, [settings]);
   const [savedToast, setSavedToast] = useState(false);
   const [whitelistInput, setWhitelistInput] = useState(settings.whitelistExtensions.join(', '));
   const [blacklistExtInput, setBlacklistExtInput] = useState(settings.blacklistExtensions.join(', '));
