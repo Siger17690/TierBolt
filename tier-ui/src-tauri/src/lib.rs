@@ -127,7 +127,22 @@ impl Default for SharedWatcherConfig {
 pub struct AppState {
     pub watcher_config: Arc<Mutex<SharedWatcherConfig>>,
     pub active_project_ops: Arc<Mutex<HashSet<String>>>,
+    pub cancel_project_ops: Arc<Mutex<HashSet<String>>>,
     pub any_game_running: Arc<AtomicBool>,
+}
+
+fn is_project_cancelled(cancel_ops: Option<&Arc<Mutex<HashSet<String>>>>, key: &str) -> bool {
+    cancel_ops
+        .and_then(|ops| ops.lock().ok().map(|g| g.contains(key)))
+        .unwrap_or(false)
+}
+
+fn clear_project_cancelled(cancel_ops: Option<&Arc<Mutex<HashSet<String>>>>, key: &str) {
+    if let Some(ops) = cancel_ops {
+        if let Ok(mut g) = ops.lock() {
+            g.remove(key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -566,7 +581,10 @@ fn execute_boost_project(
     ssd_cache_root: String,
     config: Option<ScanConfig>,
     quota_bytes: Option<u64>,
+    cancel_ops: Option<&Arc<Mutex<HashSet<String>>>>,
 ) -> Result<BoostProjectResult, String> {
+    let op_key = normalize_project_op_key(&project_root);
+    clear_project_cancelled(cancel_ops, &op_key);
     let cfg = config.unwrap_or_default();
     let root_path = PathBuf::from(&project_root);
     let cache_base = PathBuf::from(&ssd_cache_root);
@@ -590,7 +608,19 @@ fn execute_boost_project(
     let mut stopped_by_free_space_guardrail = false;
     let mut last_file_err: Option<String> = None;
 
+    let mut cancelled = false;
     for (idx, asset) in assets.into_iter().enumerate() {
+        if is_project_cancelled(cancel_ops, &op_key) {
+            cancelled = true;
+            append_log(
+                "INFO",
+                &format!(
+                    "boost_project '{}' cancelled by user after {} file(s)",
+                    project_root, boosted_count
+                ),
+            );
+            break;
+        }
         // 15 GB minimum Windows free space guardrail
         if ssd_avail < MIN_SSD_FREE_SPACE_BYTES.saturating_add(asset.size_bytes) {
             stopped_by_free_space_guardrail = true;
@@ -657,7 +687,8 @@ fn execute_boost_project(
         );
     }
 
-    if boosted_count == 0 {
+    clear_project_cancelled(cancel_ops, &op_key);
+    if boosted_count == 0 && !cancelled {
         if let Some(err) = last_file_err {
             return Err(err);
         }
@@ -864,6 +895,19 @@ async fn open_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn cancel_project_operation(state: State<'_, AppState>, project_root: String) -> Result<(), String> {
+    let key = normalize_project_op_key(&project_root);
+    if let Ok(mut guard) = state.cancel_project_ops.lock() {
+        guard.insert(key);
+    }
+    append_log(
+        "INFO",
+        &format!("Cancellation requested for project '{}'", project_root),
+    );
+    Ok(())
+}
+
+#[tauri::command]
 async fn boost_project(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -873,9 +917,17 @@ async fn boost_project(
     quota_bytes: Option<u64>,
 ) -> Result<BoostProjectResult, String> {
     let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "boost")?;
+    let cancel_ops = Arc::clone(&state.cancel_project_ops);
     tokio::task::spawn_blocking(move || {
         let _op_guard = op_guard;
-        execute_boost_project(&app, project_root, ssd_cache_root, config, quota_bytes)
+        execute_boost_project(
+            &app,
+            project_root,
+            ssd_cache_root,
+            config,
+            quota_bytes,
+            Some(&cancel_ops),
+        )
     })
     .await
     .map_err(|e| format!("boost task failed: {e}"))?
@@ -977,8 +1029,11 @@ async fn compress_project(
 ) -> Result<usize, String> {
     let op_guard =
         ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "compress")?;
+    let cancel_ops = Arc::clone(&state.cancel_project_ops);
     tokio::task::spawn_blocking(move || {
         let _op_guard = op_guard;
+        let op_key = normalize_project_op_key(&project_root);
+        clear_project_cancelled(Some(&cancel_ops), &op_key);
         let root_path = PathBuf::from(&project_root);
         validate_safe_path(&root_path).map_err(|e| e.to_string())?;
         let cfg = config.unwrap_or_default();
@@ -995,6 +1050,16 @@ async fn compress_project(
         let mut compressed_count = 0usize;
 
         for (idx, asset) in assets.into_iter().enumerate() {
+            if is_project_cancelled(Some(&cancel_ops), &op_key) {
+                append_log(
+                    "INFO",
+                    &format!(
+                        "compress_project '{}' cancelled by user after {} file(s)",
+                        project_root, compressed_count
+                    ),
+                );
+                break;
+            }
             if is_blacklisted(&asset.path, &cfg) {
                 continue;
             }
@@ -1020,18 +1085,44 @@ async fn compress_project(
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;
-                    let status = Command::new("compact.exe")
+                    let mut child = Command::new("compact.exe")
                         .arg("/C")
                         .arg(format!("/EXE:{algo_arg}"))
                         .arg(&asset.path)
                         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                        .status()
+                        .spawn()
                         .map_err(|e| format!("failed to run compact.exe: {e}"))?;
-                    if !status.success() {
-                        return Err(format!(
-                            "compact.exe failed for {} with exit status {status}",
-                            asset.path.display()
-                        ));
+                    let mut was_cancelled = false;
+                    let status = loop {
+                        if is_project_cancelled(Some(&cancel_ops), &op_key) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            was_cancelled = true;
+                            break None;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(st)) => break Some(st),
+                            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+                            Err(e) => return Err(format!("compact.exe wait failed: {e}")),
+                        }
+                    };
+                    if was_cancelled {
+                        append_log(
+                            "INFO",
+                            &format!(
+                                "compress_project '{}' cancelled mid-file after {} file(s)",
+                                project_root, compressed_count
+                            ),
+                        );
+                        break;
+                    }
+                    if let Some(st) = status {
+                        if !st.success() {
+                            return Err(format!(
+                                "compact.exe failed for {} with exit status {st}",
+                                asset.path.display()
+                            ));
+                        }
                     }
                     compressed_count += 1;
                 }
@@ -1057,6 +1148,7 @@ async fn compress_project(
                 started,
             );
         }
+        clear_project_cancelled(Some(&cancel_ops), &op_key);
 
         append_log(
             "INFO",
@@ -2285,6 +2377,7 @@ fn spawn_in_app_watcher(
                                 ssd_cache_dir_str,
                                 None,
                                 Some(ssd_quota_bytes),
+                                None,
                             ) {
                                 Ok(res) => {
                                     append_log(
@@ -2608,6 +2701,7 @@ pub fn run() {
             boost_single_file,
             restore_single_file,
             open_folder,
+            cancel_project_operation,
             boost_project,
             restore_project,
             compress_project,

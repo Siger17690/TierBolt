@@ -112,6 +112,8 @@ export default function App() {
   const [drives, setDrives] = useState<StorageDriveInfo[]>(initialCache.drives);
   const [shaderCache, setShaderCache] = useState<ShaderCacheEntry[]>([]);
   const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
+  const [cancellingProjectId, setCancellingProjectId] = useState<string | null>(null);
+  const [selectedLibraryProjectId, setSelectedLibraryProjectId] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState<boolean>(() => !backend.isTauri());
   const [transferProgress, setTransferProgress] = useState<TransferProgress | null>(null);
   const [postGameNotice, setPostGameNotice] = useState<PostGameNotification | null>(null);
@@ -385,7 +387,25 @@ export default function App() {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyProjectId(null);
+      setCancellingProjectId(null);
       setTransferProgress(null);
+    }
+  };
+
+  const handleCancelProjectOperation = async (id: string) => {
+    const proj = projects.find((p) => p.id === id);
+    if (!proj) return;
+    setCancellingProjectId(id);
+    try {
+      await backend.cancelProjectOperation(proj.root_path);
+      handleAppendActivity({
+        action: 'copy_ssd',
+        title: `Cancelling operation · ${proj.name}`,
+        detail: 'Waiting for current file transfer or compression step to stop safely',
+      });
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setCancellingProjectId(null);
     }
   };
 
@@ -408,6 +428,7 @@ export default function App() {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyProjectId(null);
+      setCancellingProjectId(null);
       setTransferProgress(null);
     }
   };
@@ -430,6 +451,8 @@ export default function App() {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyProjectId(null);
+      setCancellingProjectId(null);
+      setTransferProgress(null);
     }
   };
 
@@ -465,6 +488,8 @@ export default function App() {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyProjectId(null);
+      setCancellingProjectId(null);
+      setTransferProgress(null);
     }
   };
 
@@ -485,6 +510,8 @@ export default function App() {
       return null;
     } finally {
       setBusyProjectId(null);
+      setCancellingProjectId(null);
+      setTransferProgress(null);
     }
   };
 
@@ -672,6 +699,10 @@ export default function App() {
               onRestoreProject={handleRestoreProject}
               onRefresh={refreshAll}
               onRescanDrives={handleRescanDrives}
+              onOpenProjectDetails={(projectId) => {
+                setSelectedLibraryProjectId(projectId);
+                setActiveTab('library');
+              }}
               busyProjectId={busyProjectId}
             />
           )}
@@ -681,10 +712,14 @@ export default function App() {
               projects={projects}
               settings={settings}
               busyProjectId={busyProjectId}
+              cancellingProjectId={cancellingProjectId}
               transferProgress={transferProgress}
+              initialDetailsProjectId={selectedLibraryProjectId}
+              onClearInitialDetailsProject={() => setSelectedLibraryProjectId(null)}
               onBoostProject={handleBoostProject}
               onRestoreProject={handleRestoreProject}
               onCompressProject={handleCompressProject}
+              onCancelOperation={handleCancelProjectOperation}
               onAddProject={handleAddProject}
               onRemoveProject={handleRemoveProject}
               onTogglePinProject={handleTogglePinProject}

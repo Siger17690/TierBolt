@@ -45,6 +45,7 @@ interface DashboardViewProps {
   onRestoreProject: (id: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onRescanDrives: () => Promise<void>;
+  onOpenProjectDetails?: (projectId: string) => void;
   busyProjectId: string | null;
 }
 
@@ -79,6 +80,7 @@ export function DashboardView({
   onRestoreProject,
   onRefresh,
   onRescanDrives,
+  onOpenProjectDetails,
   busyProjectId,
 }: DashboardViewProps) {
   const [rescanningDrives, setRescanningDrives] = useState(false);
@@ -651,9 +653,28 @@ export function DashboardView({
                               : 'bg-[var(--text-muted)]'
                         }`}
                       />
-                      <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-                        {proj.name}
-                      </span>
+                      {onOpenProjectDetails ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenProjectDetails(proj.id)}
+                          title={
+                            settings.language === 'th'
+                              ? 'เปิดหน้ารายละเอียดไฟล์ในคลังเกม'
+                              : 'Open file details in Project Library'
+                          }
+                          className="group inline-flex min-w-0 items-center gap-1 truncate text-left text-sm font-medium text-[var(--text-primary)] hover:underline"
+                        >
+                          <span className="truncate">{proj.name}</span>
+                          <ChevronRight
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--text-primary)]"
+                            strokeWidth={1.5}
+                          />
+                        </button>
+                      ) : (
+                        <span className="truncate text-sm font-medium text-[var(--text-primary)]">
+                          {proj.name}
+                        </span>
+                      )}
                       {proj.pinned && (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-amber-text)]">
                           <Pin className="h-2.5 w-2.5" strokeWidth={1.5} />

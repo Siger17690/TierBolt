@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   FolderPlus,
   Gamepad2,
@@ -45,10 +45,14 @@ interface LibraryViewProps {
   projects: ProjectItem[];
   settings: AppSettings;
   busyProjectId: string | null;
+  cancellingProjectId?: string | null;
   transferProgress: TransferProgress | null;
+  initialDetailsProjectId?: string | null;
+  onClearInitialDetailsProject?: () => void;
   onBoostProject: (id: string) => Promise<void>;
   onRestoreProject: (id: string) => Promise<void>;
   onCompressProject: (id: string, algo: CompressionAlgo) => Promise<void>;
+  onCancelOperation?: (id: string) => Promise<void>;
   onAddProject: (project: ProjectItem) => Promise<void>;
   onRemoveProject: (id: string) => Promise<void>;
   onTogglePinProject: (id: string) => Promise<void>;
@@ -62,10 +66,14 @@ export function LibraryView({
   projects,
   settings,
   busyProjectId,
+  cancellingProjectId,
   transferProgress,
+  initialDetailsProjectId,
+  onClearInitialDetailsProject,
   onBoostProject,
   onRestoreProject,
   onCompressProject,
+  onCancelOperation,
   onAddProject,
   onRemoveProject,
   onTogglePinProject,
@@ -75,6 +83,15 @@ export function LibraryView({
   onAppendActivity,
 }: LibraryViewProps) {
   const [detailsProject, setDetailsProject] = useState<ProjectItem | null>(null);
+
+  useEffect(() => {
+    if (!initialDetailsProjectId) return;
+    const found = projects.find((p) => p.id === initialDetailsProjectId);
+    if (found) {
+      setDetailsProject(found);
+      onClearInitialDetailsProject?.();
+    }
+  }, [initialDetailsProjectId, projects, onClearInitialDetailsProject]);
   const [modalOpen, setModalOpen] = useState(false);
   const [folderPath, setFolderPath] = useState('D:\\SteamLibrary\\steamapps\\common\\Palworld');
   const [projectName, setProjectName] = useState('');
@@ -510,6 +527,24 @@ export function LibraryView({
                     </button>
                   )}
 
+                  {isBusy && onCancelOperation && (!transferProgress || transferProgress.project_root !== proj.root_path) && (
+                    <button
+                      type="button"
+                      onClick={() => void onCancelOperation(proj.id)}
+                      disabled={cancellingProjectId === proj.id}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 text-xs font-medium text-rose-500 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {cancellingProjectId === proj.id
+                        ? settings.language === 'th'
+                          ? 'กำลังยกเลิก...'
+                          : 'Cancelling...'
+                        : settings.language === 'th'
+                          ? 'ยกเลิก'
+                          : 'Cancel'}
+                    </button>
+                  )}
+
                   <button
                     onClick={() => onRemoveProject(proj.id)}
                     disabled={isBusy}
@@ -528,9 +563,28 @@ export function LibraryView({
                     <span className="truncate text-[var(--text-secondary)]">
                       {transferProgress.current_file} ({transferProgress.file_index}/{transferProgress.total_files})
                     </span>
-                    <span className="text-[var(--accent-amber-text)]">
-                      {transferProgress.percent.toFixed(0)}% · {transferProgress.speed_mb_s.toFixed(1)} MB/s
-                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[var(--accent-amber-text)]">
+                        {transferProgress.percent.toFixed(0)}% · {transferProgress.speed_mb_s.toFixed(1)} MB/s
+                      </span>
+                      {onCancelOperation && (
+                        <button
+                          type="button"
+                          onClick={() => void onCancelOperation(proj.id)}
+                          disabled={cancellingProjectId === proj.id}
+                          className="inline-flex h-6 items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 font-sans text-[11px] font-medium text-rose-500 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          <X className="h-3 w-3" strokeWidth={1.5} />
+                          {cancellingProjectId === proj.id
+                            ? settings.language === 'th'
+                              ? 'กำลังยกเลิก...'
+                              : 'Cancelling...'
+                            : settings.language === 'th'
+                              ? 'ยกเลิก'
+                              : 'Cancel'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
                     <div

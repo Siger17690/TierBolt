@@ -794,6 +794,12 @@ export const backend = {
     }
   },
 
+  async cancelProjectOperation(projectRoot: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('cancel_project_operation', { projectRoot });
+    }
+  },
+
   async scanFolder(rootPath: string, minSizeMbOverride?: number): Promise<ScannedAsset[]> {
     const settings = loadSettings();
     const effectiveSettings =
