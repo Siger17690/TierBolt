@@ -15,6 +15,7 @@ import {
   Radar,
   Pin,
   Flame,
+  ChevronRight,
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
@@ -28,6 +29,7 @@ import {
   formatRelativeTime,
   getAiOptions,
   isCompressedStatus,
+  type ActivityLogItem,
   type AppSettings,
   type CompressionAlgo,
   type DiscoveredGame,
@@ -37,6 +39,7 @@ import {
   type TransferProgress,
 } from '../lib/backend';
 import { t } from '../lib/i18n';
+import { ProjectDetailsModal } from './ProjectDetailsModal';
 
 interface LibraryViewProps {
   projects: ProjectItem[];
@@ -51,6 +54,8 @@ interface LibraryViewProps {
   onTogglePinProject: (id: string) => Promise<void>;
   onUpdateProjectThreshold: (id: string, minFileSizeMb: number) => Promise<void>;
   onPrewarmProject: (id: string) => Promise<PrewarmResult | null>;
+  onRefresh?: () => Promise<void> | void;
+  onAppendActivity?: (entry: Omit<ActivityLogItem, 'id' | 'timestamp'>) => void;
 }
 
 export function LibraryView({
@@ -66,7 +71,10 @@ export function LibraryView({
   onTogglePinProject,
   onUpdateProjectThreshold,
   onPrewarmProject,
+  onRefresh,
+  onAppendActivity,
 }: LibraryViewProps) {
+  const [detailsProject, setDetailsProject] = useState<ProjectItem | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [folderPath, setFolderPath] = useState('D:\\SteamLibrary\\steamapps\\common\\Palworld');
   const [projectName, setProjectName] = useState('');
@@ -364,7 +372,22 @@ export function LibraryView({
                   </div>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-3">
-                      <h2 className="text-sm font-medium text-[var(--text-primary)]">{proj.name}</h2>
+                      <button
+                        type="button"
+                        onClick={() => setDetailsProject(proj)}
+                        title={
+                          settings.language === 'th'
+                            ? 'คลิกเพื่อดูรายการไฟล์และจัดการรายไฟล์'
+                            : 'Click to inspect assets and manage per-file caching'
+                        }
+                        className="group inline-flex items-center gap-1 text-left text-sm font-medium text-[var(--text-primary)] transition-colors hover:underline"
+                      >
+                        <span>{proj.name}</span>
+                        <ChevronRight
+                          className="h-3.5 w-3.5 text-[var(--text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--text-primary)]"
+                          strokeWidth={1.5}
+                        />
+                      </button>
                       {renderStatus(proj)}
                       {proj.pinned && (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-amber-text)]">
@@ -695,6 +718,18 @@ export function LibraryView({
             </div>
           </div>
         </div>
+      )}
+
+      {detailsProject && (
+        <ProjectDetailsModal
+          project={detailsProject}
+          settings={settings}
+          onClose={() => setDetailsProject(null)}
+          onFileChanged={() => {
+            void onRefresh?.();
+          }}
+          onAppendActivity={onAppendActivity}
+        />
       )}
     </div>
   );

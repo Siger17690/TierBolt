@@ -699,6 +699,171 @@ fn execute_boost_project(
 }
 
 #[tauri::command]
+async fn boost_single_file(
+    state: State<'_, AppState>,
+    project_root: String,
+    relative_path: String,
+    ssd_cache_root: String,
+    quota_bytes: Option<u64>,
+) -> Result<u64, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "boost")?;
+    tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard;
+        let root_path = PathBuf::from(&project_root);
+        let cache_base = PathBuf::from(&ssd_cache_root);
+        let rel_path = PathBuf::from(&relative_path);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return Err("Invalid relative file path".to_string());
+        }
+
+        let source_path = root_path.join(&rel_path);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let target_path = game_cache_root.join(&rel_path);
+        validate_safe_path(&source_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&target_path).map_err(|e| e.to_string())?;
+
+        let meta = std::fs::symlink_metadata(&source_path)
+            .map_err(|e| format!("Failed to read file metadata: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("File is already linked on SSD Cache".to_string());
+        }
+        let file_size = meta.len();
+
+        let ssd_avail = available_disk_bytes_for_path(&cache_base);
+        if ssd_avail < MIN_SSD_FREE_SPACE_BYTES.saturating_add(file_size) {
+            return Err("Stopped by 15 GB minimum Windows free-space guardrail on SSD".to_string());
+        }
+
+        let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+        let current_used_bytes = journal.total_boosted_bytes().unwrap_or(0);
+        let quota_limit = quota_bytes.unwrap_or(50 * 1024 * 1024 * 1024);
+        let remaining_quota = quota_limit.saturating_sub(current_used_bytes);
+        if file_size > remaining_quota {
+            return Err(format!(
+                "File exceeds remaining SSD cache quota ({:.2} GB needed, {:.2} GB remaining)",
+                file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+                remaining_quota as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+
+        let req = IpcRequest::BoostFile {
+            source_path: source_path.clone(),
+            target_path: target_path.clone(),
+        };
+        if send_ipc_request(&req).is_err() {
+            boost_file(&journal, &source_path, &target_path).map_err(|e| e.to_string())?;
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "boost_single_file '{}' -> '{}' ({} bytes)",
+                source_path.display(),
+                target_path.display(),
+                file_size
+            ),
+        );
+        Ok(file_size)
+    })
+    .await
+    .map_err(|e| format!("boost_single_file task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_single_file(
+    state: State<'_, AppState>,
+    project_root: String,
+    relative_path: String,
+    ssd_cache_root: String,
+) -> Result<u64, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "restore")?;
+    tokio::task::spawn_blocking(move || {
+        let _op_guard = op_guard;
+        let root_path = PathBuf::from(&project_root);
+        let cache_base = PathBuf::from(&ssd_cache_root);
+        let rel_path = PathBuf::from(&relative_path);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return Err("Invalid relative file path".to_string());
+        }
+
+        let source_path = root_path.join(&rel_path);
+        validate_safe_path(&source_path).map_err(|e| e.to_string())?;
+
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let per_game_ssd_path = game_cache_root.join(&rel_path);
+        let legacy_ssd_path = cache_base.join(&rel_path);
+        let target_path = if per_game_ssd_path.exists() {
+            per_game_ssd_path
+        } else {
+            legacy_ssd_path
+        };
+        validate_safe_path(&target_path).map_err(|e| e.to_string())?;
+
+        let file_size = std::fs::metadata(&target_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+        let req = IpcRequest::RestoreFile {
+            source_path: source_path.clone(),
+            target_path: target_path.clone(),
+        };
+        if send_ipc_request(&req).is_err() {
+            restore_file(&journal, &source_path, &target_path).map_err(|e| e.to_string())?;
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "restore_single_file '{}' <- '{}' ({} bytes)",
+                source_path.display(),
+                target_path.display(),
+                file_size
+            ),
+        );
+        Ok(file_size)
+    })
+    .await
+    .map_err(|e| format!("restore_single_file task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn open_folder(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = PathBuf::from(&path);
+        validate_safe_path(&dir).map_err(|e| e.to_string())?;
+        if !dir.exists() {
+            return Err(format!("Folder does not exist yet: {}", dir.display()));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("open_folder task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn boost_project(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2440,6 +2605,9 @@ pub fn run() {
             open_developer_settings,
             discover_installed_games,
             scan_folder,
+            boost_single_file,
+            restore_single_file,
+            open_folder,
             boost_project,
             restore_project,
             compress_project,

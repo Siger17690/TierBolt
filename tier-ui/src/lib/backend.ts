@@ -763,12 +763,47 @@ export const backend = {
     return loadMockProjects();
   },
 
-  async scanFolder(rootPath: string): Promise<ScannedAsset[]> {
+  async boostSingleFile(project: ProjectItem, relativePath: string): Promise<number> {
     const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<number>('boost_single_file', {
+        projectRoot: project.root_path,
+        relativePath,
+        ssdCacheRoot: settings.ssdCachePath,
+        quotaBytes: settings.maxQuotaGb * GB,
+      });
+    }
+    return 0;
+  },
+
+  async restoreSingleFile(project: ProjectItem, relativePath: string): Promise<number> {
+    const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<number>('restore_single_file', {
+        projectRoot: project.root_path,
+        relativePath,
+        ssdCacheRoot: settings.ssdCachePath,
+      });
+    }
+    return 0;
+  },
+
+  async openFolder(path: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('open_folder', { path });
+    }
+  },
+
+  async scanFolder(rootPath: string, minSizeMbOverride?: number): Promise<ScannedAsset[]> {
+    const settings = loadSettings();
+    const effectiveSettings =
+      minSizeMbOverride !== undefined
+        ? { ...settings, minFileSizeMb: minSizeMbOverride }
+        : settings;
     if (isTauriRuntime()) {
       return invoke<ScannedAsset[]>('scan_folder', {
         root: rootPath,
-        config: buildScanConfig(settings),
+        config: buildScanConfig(effectiveSettings),
       });
     }
 

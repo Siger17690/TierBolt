@@ -690,6 +690,8 @@ export default function App() {
               onTogglePinProject={handleTogglePinProject}
               onUpdateProjectThreshold={handleUpdateProjectThreshold}
               onPrewarmProject={handlePrewarmProject}
+              onRefresh={refreshAll}
+              onAppendActivity={handleAppendActivity}
             />
           )}
 
