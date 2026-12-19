@@ -58,7 +58,8 @@ export function ProjectDetailsModal({
 
   const ssdGameCacheDir = useMemo(() => {
     const base = settings.ssdCachePath.replace(/[\\/]+$/, '');
-    const gameName = folderBasename(project.root_path) || project.name;
+    const rawName = folderBasename(project.root_path) || project.name;
+    const gameName = rawName.replace(/[<>:"/\\|?*]/g, '_');
     return `${base}\\${gameName}`;
   }, [settings.ssdCachePath, project.root_path, project.name]);
 
@@ -180,7 +181,7 @@ export function ProjectDetailsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4 backdrop-blur-[1px]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"

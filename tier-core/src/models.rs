@@ -355,6 +355,12 @@ pub enum IpcRequest {
         mount_point: PathBuf,
         backup_dir: PathBuf,
     },
+    UpdateConfig {
+        ssd_cache_dir: PathBuf,
+        ssd_quota_bytes: u64,
+        cooldown_secs: u64,
+        pinned_roots: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

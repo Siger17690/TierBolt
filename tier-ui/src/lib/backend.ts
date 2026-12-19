@@ -1127,13 +1127,23 @@ export const backend = {
     const target = projects.find((p) => p.id === projectId);
     if (!target) return projects;
 
+    let realSavedBytes: number | null = null;
     if (isTauriRuntime()) {
       const settings = loadSettings();
-      await invoke('compress_project', {
+      const res = await invoke<{
+        compressed_count: number;
+        original_bytes: number;
+        compressed_bytes: number;
+        saved_bytes: number;
+      }>('compress_project', {
         projectRoot: target.root_path,
         algo,
         config: buildScanConfig(settings, target.min_file_size_mb),
       });
+      if (res.compressed_count === 0 && algo !== 'None') {
+        return projects;
+      }
+      realSavedBytes = res.saved_bytes;
     } else {
       await new Promise((r) => setTimeout(r, 450));
     }
@@ -1144,7 +1154,8 @@ export const backend = {
             ...p,
             status: algo === 'None' ? ('OnHdd' as TierStatus) : ({ Compressed: algo } as TierStatus),
             tiered_size_bytes: 0,
-            compression_saved_bytes: algo === 'None' ? 0 : p.total_size_bytes * 0.24,
+            compression_saved_bytes:
+              algo === 'None' ? 0 : (realSavedBytes ?? p.total_size_bytes * 0.24),
           }
         : p,
     );

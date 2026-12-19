@@ -128,7 +128,44 @@ pub struct AppState {
     pub watcher_config: Arc<Mutex<SharedWatcherConfig>>,
     pub active_project_ops: Arc<Mutex<HashSet<String>>>,
     pub cancel_project_ops: Arc<Mutex<HashSet<String>>>,
+    pub active_ramdisk_backup: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
     pub any_game_running: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompressProjectResult {
+    pub compressed_count: usize,
+    pub original_bytes: u64,
+    pub compressed_bytes: u64,
+    pub saved_bytes: u64,
+}
+
+#[cfg(windows)]
+fn get_compressed_file_size_win(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut high: u32 = 0;
+        let low = GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high));
+        if low == u32::MAX && GetLastError().0 != 0 {
+            None
+        } else {
+            Some(((high as u64) << 32) | (low as u64))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn get_compressed_file_size_win(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.len())
 }
 
 fn is_project_cancelled(cancel_ops: Option<&Arc<Mutex<HashSet<String>>>>, key: &str) -> bool {
@@ -814,8 +851,11 @@ async fn restore_single_file(
     ssd_cache_root: String,
 ) -> Result<u64, String> {
     let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "restore")?;
+    let cancel_ops = Arc::clone(&state.cancel_project_ops);
     tokio::task::spawn_blocking(move || {
         let _op_guard = op_guard;
+        let op_key = normalize_project_op_key(&project_root);
+        clear_project_cancelled(Some(&cancel_ops), &op_key);
         let root_path = PathBuf::from(&project_root);
         let cache_base = PathBuf::from(&ssd_cache_root);
         let rel_path = PathBuf::from(&relative_path);
@@ -841,6 +881,12 @@ async fn restore_single_file(
             legacy_ssd_path
         };
         validate_safe_path(&target_path).map_err(|e| e.to_string())?;
+        if !target_path.exists() {
+            return Err(format!(
+                "Cached SSD file not found: {}",
+                target_path.display()
+            ));
+        }
 
         let file_size = std::fs::metadata(&target_path)
             .map(|m| m.len())
@@ -855,6 +901,7 @@ async fn restore_single_file(
             restore_file(&journal, &source_path, &target_path).map_err(|e| e.to_string())?;
         }
 
+        clear_project_cancelled(Some(&cancel_ops), &op_key);
         append_log(
             "INFO",
             &format!(
@@ -942,8 +989,11 @@ async fn restore_project(
     config: Option<ScanConfig>,
 ) -> Result<usize, String> {
     let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "restore")?;
+    let cancel_ops = Arc::clone(&state.cancel_project_ops);
     tokio::task::spawn_blocking(move || {
         let _op_guard = op_guard;
+        let op_key = normalize_project_op_key(&project_root);
+        clear_project_cancelled(Some(&cancel_ops), &op_key);
         let root_path = PathBuf::from(&project_root);
         let cache_base = PathBuf::from(&ssd_cache_root);
         validate_safe_path(&root_path).map_err(|e| e.to_string())?;
@@ -960,6 +1010,16 @@ async fn restore_project(
         let mut fallback_journal: Option<JournalDb> = None;
 
         for (idx, asset) in assets.into_iter().enumerate() {
+            if is_project_cancelled(Some(&cancel_ops), &op_key) {
+                append_log(
+                    "INFO",
+                    &format!(
+                        "restore_project '{}' cancelled by user after {} file(s)",
+                        project_root, restored_count
+                    ),
+                );
+                break;
+            }
             emit_progress(
                 &app,
                 &project_root,
@@ -1009,6 +1069,7 @@ async fn restore_project(
             );
         }
 
+        clear_project_cancelled(Some(&cancel_ops), &op_key);
         append_log(
             "INFO",
             &format!("restore_project '{}': restored_count={}", project_root, restored_count),
@@ -1026,7 +1087,7 @@ async fn compress_project(
     project_root: String,
     algo: CompressionAlgo,
     config: Option<ScanConfig>,
-) -> Result<usize, String> {
+) -> Result<CompressProjectResult, String> {
     let op_guard =
         ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "compress")?;
     let cancel_ops = Arc::clone(&state.cancel_project_ops);
@@ -1040,7 +1101,12 @@ async fn compress_project(
         let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
 
         let Some(algo_arg) = algo.as_compact_arg() else {
-            return Ok(0);
+            return Ok(CompressProjectResult {
+                compressed_count: 0,
+                original_bytes: 0,
+                compressed_bytes: 0,
+                saved_bytes: 0,
+            });
         };
 
         let total_files = assets.len();
@@ -1048,6 +1114,8 @@ async fn compress_project(
         let started = Instant::now();
         let mut bytes_done = 0u64;
         let mut compressed_count = 0usize;
+        let mut original_bytes = 0u64;
+        let mut compressed_bytes = 0u64;
 
         for (idx, asset) in assets.into_iter().enumerate() {
             if is_project_cancelled(Some(&cancel_ops), &op_key) {
@@ -1137,6 +1205,10 @@ async fn compress_project(
             }
 
             bytes_done = bytes_done.saturating_add(asset.size_bytes);
+            original_bytes = original_bytes.saturating_add(asset.size_bytes);
+            let actual_compressed =
+                get_compressed_file_size_win(&asset.path).unwrap_or(asset.size_bytes);
+            compressed_bytes = compressed_bytes.saturating_add(actual_compressed);
             emit_progress(
                 &app,
                 &project_root,
@@ -1150,14 +1222,20 @@ async fn compress_project(
         }
         clear_project_cancelled(Some(&cancel_ops), &op_key);
 
+        let saved_bytes = original_bytes.saturating_sub(compressed_bytes);
         append_log(
             "INFO",
             &format!(
-                "compress_project '{}' ({:?}): compressed_count={}",
-                project_root, algo, compressed_count
+                "compress_project '{}' ({:?}): compressed_count={} saved_bytes={}",
+                project_root, algo, compressed_count, saved_bytes
             ),
         );
-        Ok(compressed_count)
+        Ok(CompressProjectResult {
+            compressed_count,
+            original_bytes,
+            compressed_bytes,
+            saved_bytes,
+        })
     })
     .await
     .map_err(|e| format!("compress task failed: {e}"))?
@@ -1191,19 +1269,32 @@ fn get_ramdisk_status() -> Result<RamDiskStatus, String> {
 }
 
 #[tauri::command]
-fn mount_ramdisk(config: RamDiskConfig) -> Result<RamDiskStatus, String> {
+fn mount_ramdisk(state: State<'_, AppState>, config: RamDiskConfig) -> Result<RamDiskStatus, String> {
     validate_safe_path(&config.mount_point)
         .and_then(|_| validate_safe_path(&config.backup_dir))
         .and_then(|_| validate_safe_path(&config.target_shader_dir))
         .map_err(|e| e.to_string())?;
+    let mp = config.mount_point.clone();
+    let bd = config.backup_dir.clone();
     match send_ipc_request(&IpcRequest::MountRamDisk(config))? {
-        IpcResponse::RamDiskStatus(status) => Ok(status),
+        IpcResponse::RamDiskStatus(status) => {
+            if status.mounted {
+                if let Ok(mut guard) = state.active_ramdisk_backup.lock() {
+                    *guard = Some((mp, bd));
+                }
+            }
+            Ok(status)
+        }
         other => Err(format!("unexpected IPC response: {other:?}")),
     }
 }
 
 #[tauri::command]
-fn unmount_ramdisk(mount_point: String, backup_dir: Option<String>) -> Result<RamDiskStatus, String> {
+fn unmount_ramdisk(
+    state: State<'_, AppState>,
+    mount_point: String,
+    backup_dir: Option<String>,
+) -> Result<RamDiskStatus, String> {
     let mp = PathBuf::from(mount_point);
     validate_safe_path(&mp).map_err(|e| e.to_string())?;
     let bd = match backup_dir {
@@ -1219,7 +1310,14 @@ fn unmount_ramdisk(mount_point: String, backup_dir: Option<String>) -> Result<Ra
         backup_dir: bd,
     };
     match send_ipc_request(&req)? {
-        IpcResponse::RamDiskStatus(status) => Ok(status),
+        IpcResponse::RamDiskStatus(status) => {
+            if !status.mounted {
+                if let Ok(mut guard) = state.active_ramdisk_backup.lock() {
+                    *guard = None;
+                }
+            }
+            Ok(status)
+        }
         other => Err(format!("unexpected IPC response: {other:?}")),
     }
 }
@@ -1958,6 +2056,11 @@ fn sync_watcher_state(
 ) -> Result<(), String> {
     let cache_path = PathBuf::from(&ssd_cache_dir);
     validate_safe_path(&cache_path).map_err(|e| e.to_string())?;
+    let pinned_roots: Vec<PathBuf> = projects
+        .iter()
+        .filter(|p| p.pinned)
+        .map(|p| PathBuf::from(&p.root_path))
+        .collect();
     let mut cfg = state
         .watcher_config
         .lock()
@@ -1966,9 +2069,20 @@ fn sync_watcher_state(
     cfg.ignored_roots = ignored_roots.unwrap_or_default();
     cfg.auto_watcher_enabled = auto_watcher_enabled.unwrap_or(true);
     cfg.auto_boost_on_exit = auto_boost_on_exit;
-    cfg.ssd_cache_dir = cache_path;
+    cfg.ssd_cache_dir = cache_path.clone();
     cfg.ssd_quota_bytes = ssd_quota_bytes;
     cfg.lru_cooldown_hours = lru_cooldown_hours;
+    drop(cfg);
+
+    let cooldown_secs = lru_cooldown_hours.saturating_mul(3600);
+    std::thread::spawn(move || {
+        let _ = send_ipc_request(&IpcRequest::UpdateConfig {
+            ssd_cache_dir: cache_path,
+            ssd_quota_bytes,
+            cooldown_secs,
+            pinned_roots,
+        });
+    });
     Ok(())
 }
 
@@ -2181,7 +2295,10 @@ fn spawn_in_app_watcher(
                                         let total_bytes: u64 =
                                             assets.iter().map(|a| a.size_bytes).sum();
                                         let asset_count = assets.len();
-                                        let new_id = format!("auto-{}", now_epoch_secs());
+                                        static AUTO_ID_SEQ: std::sync::atomic::AtomicU64 =
+                                            std::sync::atomic::AtomicU64::new(1);
+                                        let seq = AUTO_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+                                        let new_id = format!("auto-{}-{}", now_epoch_secs(), seq);
                                         let info = WatcherProjectInfo {
                                             id: new_id,
                                             name: game_name,
@@ -2205,7 +2322,7 @@ fn spawn_in_app_watcher(
                                     }
                                 }
                             }
-                        } else if !exe_lower.starts_with("c:") {
+                        } else if !exe_lower.is_empty() && !exe_lower.starts_with("c:") {
                             append_log(
                                 "INFO",
                                 &format!(
@@ -2446,8 +2563,28 @@ fn minimize_to_tray(window: tauri::Window) {
     let _ = window.hide();
 }
 
+fn sync_and_unmount_ramdisk_before_quit(app: &tauri::AppHandle) {
+    if let Ok(IpcResponse::RamDiskStatus(status)) =
+        send_ipc_request(&IpcRequest::GetRamDiskStatus)
+    {
+        if status.mounted {
+            if let Some(mp) = status.mount_point {
+                let backup_dir = app
+                    .try_state::<AppState>()
+                    .and_then(|s| s.active_ramdisk_backup.lock().ok().and_then(|g| g.clone()))
+                    .map(|(_, bd)| bd);
+                let _ = send_ipc_request(&IpcRequest::UnmountRamDisk {
+                    mount_point: mp,
+                    backup_dir,
+                });
+            }
+        }
+    }
+}
+
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    sync_and_unmount_ramdisk_before_quit(&app);
     app.exit(0);
 }
 
@@ -2642,6 +2779,7 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        sync_and_unmount_ramdisk_before_quit(app);
                         app.exit(0);
                     }
                     _ => {}

@@ -296,6 +296,28 @@ impl ServiceState {
                     }
                 }
             }
+
+            IpcRequest::UpdateConfig {
+                ssd_cache_dir,
+                ssd_quota_bytes,
+                cooldown_secs,
+                pinned_roots,
+            } => {
+                if let Err(err) = validate_safe_path(&ssd_cache_dir) {
+                    return err_response("INVALID_PATH", err.to_string());
+                }
+                for root in &pinned_roots {
+                    if let Err(err) = validate_safe_path(root) {
+                        return err_response("INVALID_PATH", err.to_string());
+                    }
+                }
+                let mut cfg = self.watcher_config.lock().await;
+                cfg.ssd_cache_dir = ssd_cache_dir;
+                cfg.ssd_quota_bytes = ssd_quota_bytes;
+                cfg.cooldown_secs = cooldown_secs;
+                cfg.pinned_roots = pinned_roots;
+                IpcResponse::Ok
+            }
         }
     }
 }
