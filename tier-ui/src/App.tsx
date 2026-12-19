@@ -344,6 +344,27 @@ export default function App() {
       },
     );
 
+    register<{ project_id: string; project_name: string; error: string }>(
+      'auto-boost-failed',
+      (payload) => {
+        setBusyProjectId((prev) => (prev === payload.project_id ? null : prev));
+        setCancellingProjectId((prev) => (prev === payload.project_id ? null : prev));
+        setTransferProgress(null);
+        setErrorMessage(
+          payload.error.includes('448') || payload.error.includes('untrusted mount point')
+            ? settings.language === 'th'
+              ? `Windows บล็อกการเข้าถึง Symlink ของ ${payload.project_name} (os error 448) — กรุณาเปิด TierBolt ด้วยสิทธิ์เดียวกับโฟลเดอร์เกม หรือใช้ "อุ่นไฟล์เข้า RAM" / "บีบอัด XPRESS8K" แทน`
+              : `Windows blocked symlink traversal for ${payload.project_name} (os error 448) — run TierBolt with matching privileges or use Pre-warm RAM / XPRESS8K instead`
+            : `Auto-copy failed for ${payload.project_name}: ${payload.error}`,
+        );
+        handleAppendActivity({
+          action: 'copy_ssd',
+          title: `Auto-copy failed · ${payload.project_name}`,
+          detail: payload.error,
+        });
+      },
+    );
+
     register<PostGameNotification>('post-game-notification', (payload) => {
       setBusyProjectId((prev) => (prev === payload.project_id ? null : prev));
       setCancellingProjectId((prev) => (prev === payload.project_id ? null : prev));
@@ -521,6 +542,14 @@ export default function App() {
     const updated = await backend.toggleAutoBoostProject(id);
     setProjects(updated);
   };
+
+  const handleSyncProjectDiskState = useCallback(
+    (id: string, ssdBytes: number, totalBytes: number, assetCount: number) => {
+      const updated = backend.syncProjectDiskState(id, ssdBytes, totalBytes, assetCount);
+      setProjects(updated);
+    },
+    [],
+  );
 
   const handleUpdateProjectThreshold = async (id: string, minFileSizeMb: number) => {
     setBusyProjectId(id);
@@ -794,6 +823,7 @@ export default function App() {
               onRemoveProject={handleRemoveProject}
               onTogglePinProject={handleTogglePinProject}
               onToggleAutoBoostProject={handleToggleAutoBoostProject}
+              onSyncProjectDiskState={handleSyncProjectDiskState}
               onUpdateProjectThreshold={handleUpdateProjectThreshold}
               onPrewarmProject={handlePrewarmProject}
               onRefresh={refreshAll}

@@ -57,6 +57,7 @@ interface LibraryViewProps {
   onRemoveProject: (id: string) => Promise<void>;
   onTogglePinProject: (id: string) => Promise<void>;
   onToggleAutoBoostProject?: (id: string) => Promise<void>;
+  onSyncProjectDiskState?: (id: string, ssdBytes: number, totalBytes: number, assetCount: number) => void;
   onUpdateProjectThreshold: (id: string, minFileSizeMb: number) => Promise<void>;
   onPrewarmProject: (id: string) => Promise<PrewarmResult | null>;
   onRefresh?: () => Promise<void> | void;
@@ -79,6 +80,7 @@ export function LibraryView({
   onRemoveProject,
   onTogglePinProject,
   onToggleAutoBoostProject,
+  onSyncProjectDiskState,
   onUpdateProjectThreshold,
   onPrewarmProject,
   onRefresh,
@@ -386,6 +388,7 @@ export function LibraryView({
         {projects.map((proj) => {
           const isBusy = busyProjectId === proj.id;
           const isBoosted = proj.status === 'BoostedOnSsd';
+          const hasSsdFiles = isBoosted || proj.tiered_size_bytes > 0;
 
           return (
             <div
@@ -540,44 +543,30 @@ export function LibraryView({
                       onClick={() => void onToggleAutoBoostProject(proj.id)}
                       disabled={isBusy}
                       title={
-                        proj.auto_boost_on_exit !== false
-                          ? settings.language === 'th'
+                        proj.auto_boost_on_exit
+                          ? isTh
                             ? 'เปิดการคัดลอกขึ้น SSD อัตโนมัติหลังออกจากเกมนี้ (คลิกเพื่อปิด)'
                             : 'Auto-copy on exit enabled for this game (click to disable)'
-                          : settings.language === 'th'
+                          : isTh
                             ? 'ปิดการคัดลอกขึ้น SSD อัตโนมัติสำหรับเกมนี้ (คลิกเพื่อเปิด)'
                             : 'Auto-copy on exit disabled for this game (click to enable)'
                       }
                       className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
-                        proj.auto_boost_on_exit !== false
+                        proj.auto_boost_on_exit
                           ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
                           : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
                       }`}
                     >
-                      {settings.language === 'th'
-                        ? proj.auto_boost_on_exit !== false
+                      {isTh
+                        ? proj.auto_boost_on_exit
                           ? 'ย้ายอัตโนมัติ: เปิด'
                           : 'ย้ายอัตโนมัติ: ปิด'
-                        : proj.auto_boost_on_exit !== false
+                        : proj.auto_boost_on_exit
                           ? 'Auto-copy: ON'
                           : 'Auto-copy: OFF'}
                     </button>
                   )}
-                  {!isBoosted ? (
-                    <button
-                      onClick={() => onBoostProject(proj.id)}
-                      disabled={isBusy}
-                      title={
-                        isTh
-                          ? 'คัดลอกไฟล์ Asset ใหญ่ขึ้น SSD Cache แล้วสร้าง NTFS Symlink (เร่งความเร็วโหลด)'
-                          : 'Copy heavy assets to SSD Cache via NTFS Symlinks for faster loading'
-                      }
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
-                    >
-                      <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      {t(settings.language, 'lib.copySsd')}
-                    </button>
-                  ) : (
+                  {hasSsdFiles && (
                     <button
                       onClick={() => onRestoreProject(proj.id)}
                       disabled={isBusy}
@@ -593,7 +582,23 @@ export function LibraryView({
                     </button>
                   )}
 
-                  {!isBoosted && !isCompressedStatus(proj.status) && (
+                  {(!isBoosted || proj.tiered_size_bytes < proj.total_size_bytes) && (
+                    <button
+                      onClick={() => onBoostProject(proj.id)}
+                      disabled={isBusy}
+                      title={
+                        isTh
+                          ? 'คัดลอกไฟล์ Asset ใหญ่ขึ้น SSD Cache แล้วสร้าง NTFS Symlink (เร่งความเร็วโหลด)'
+                          : 'Copy heavy assets to SSD Cache via NTFS Symlinks for faster loading'
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
+                    >
+                      <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {t(settings.language, 'lib.copySsd')}
+                    </button>
+                  )}
+
+                  {!hasSsdFiles && !isCompressedStatus(proj.status) && (
                     <button
                       onClick={() => onCompressProject(proj.id, 'Xpress8k')}
                       disabled={isBusy}
@@ -865,6 +870,11 @@ export function LibraryView({
           project={detailsProject}
           settings={settings}
           onClose={() => setDetailsProject(null)}
+          onBoostAllProject={onBoostProject}
+          onRestoreAllProject={onRestoreProject}
+          onSyncDiskState={(ssdBytes, totalBytes, assetCount) => {
+            onSyncProjectDiskState?.(detailsProject.id, ssdBytes, totalBytes, assetCount);
+          }}
           onFileChanged={() => {
             void onRefresh?.();
           }}

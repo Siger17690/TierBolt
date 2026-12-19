@@ -897,9 +897,37 @@ export const backend = {
   async toggleAutoBoostProject(projectId: string): Promise<ProjectItem[]> {
     const updated = loadMockProjects().map((p) =>
       p.id === projectId
-        ? { ...p, auto_boost_on_exit: p.auto_boost_on_exit === false }
+        ? { ...p, auto_boost_on_exit: !p.auto_boost_on_exit }
         : p,
     );
+    saveMockProjects(updated);
+    return updated;
+  },
+
+  syncProjectDiskState(
+    projectId: string,
+    ssdBytes: number,
+    totalBytes: number,
+    assetCount: number,
+  ): ProjectItem[] {
+    const updated = loadMockProjects().map((p) => {
+      if (p.id !== projectId) return p;
+      const pct = totalBytes > 0 ? Math.min(100, (ssdBytes / totalBytes) * 100) : 0;
+      const nextStatus: TierStatus =
+        ssdBytes > 0
+          ? 'BoostedOnSsd'
+          : p.status === 'BoostedOnSsd'
+            ? 'OnHdd'
+            : p.status;
+      return {
+        ...p,
+        status: nextStatus,
+        tiered_size_bytes: ssdBytes,
+        total_size_bytes: totalBytes,
+        asset_count: assetCount,
+        boost_coverage_pct: pct,
+      };
+    });
     saveMockProjects(updated);
     return updated;
   },
@@ -1012,7 +1040,7 @@ export const backend = {
         name: p.name,
         root_path: p.root_path,
         pinned: Boolean(p.pinned),
-        auto_boost_on_exit: p.auto_boost_on_exit !== false,
+        auto_boost_on_exit: Boolean(p.auto_boost_on_exit),
         on_hdd: onHdd,
         boosted_bytes: Math.round(p.tiered_size_bytes || 0),
         total_size_bytes: Math.round(p.total_size_bytes || 0),

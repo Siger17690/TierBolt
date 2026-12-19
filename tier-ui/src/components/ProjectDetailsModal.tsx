@@ -27,6 +27,9 @@ interface ProjectDetailsModalProps {
   settings: AppSettings;
   onClose: () => void;
   onFileChanged: () => void;
+  onBoostAllProject?: (id: string) => Promise<void>;
+  onRestoreAllProject?: (id: string) => Promise<void>;
+  onSyncDiskState?: (ssdBytes: number, totalBytes: number, assetCount: number) => void;
   onAppendActivity?: (entry: Omit<ActivityLogItem, 'id' | 'timestamp'>) => void;
 }
 
@@ -45,6 +48,9 @@ export function ProjectDetailsModal({
   settings,
   onClose,
   onFileChanged,
+  onBoostAllProject,
+  onRestoreAllProject,
+  onSyncDiskState,
   onAppendActivity,
 }: ProjectDetailsModalProps) {
   const isTh = settings.language === 'th';
@@ -55,6 +61,8 @@ export function ProjectDetailsModal({
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [busyRelPath, setBusyRelPath] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState<'boost' | 'restore' | null>(null);
+  const [chkWarningOpen, setChkWarningOpen] = useState(false);
 
   const ssdGameCacheDir = useMemo(() => {
     const base = settings.ssdCachePath.replace(/[\\/]+$/, '');
@@ -69,6 +77,11 @@ export function ProjectDetailsModal({
     try {
       const list = await backend.scanFolder(project.root_path, project.min_file_size_mb);
       setAssets(list);
+      const nextTotal = list.reduce((acc, a) => acc + a.size_bytes, 0);
+      const nextSsd = list
+        .filter((a) => a.status === 'BoostedOnSsd')
+        .reduce((acc, a) => acc + a.size_bytes, 0);
+      onSyncDiskState?.(nextSsd, nextTotal, list.length);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -201,7 +214,7 @@ export function ProjectDetailsModal({
               >
                 {project.name}
               </h2>
-              {project.detected_engine && (
+              {project.detected_engine && project.detected_engine !== 'Unknown' && (
                 <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                   {project.detected_engine}
                 </span>
@@ -253,6 +266,71 @@ export function ProjectDetailsModal({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {ssdAssets.length > 0 && onRestoreAllProject && (
+                <button
+                  type="button"
+                  disabled={loading || bulkBusy !== null || busyRelPath !== null}
+                  onClick={async () => {
+                    setBulkBusy('restore');
+                    setError(null);
+                    try {
+                      await onRestoreAllProject(project.id);
+                      await loadAssets();
+                      onFileChanged();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBulkBusy(null);
+                    }
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  {bulkBusy === 'restore' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  )}
+                  {isTh
+                    ? `คืนทั้งหมดกลับ HDD (${ssdAssets.length})`
+                    : `Restore all (${ssdAssets.length})`}
+                </button>
+              )}
+              {hddAssets.length > 0 && onBoostAllProject && (
+                <button
+                  type="button"
+                  disabled={loading || bulkBusy !== null || busyRelPath !== null}
+                  onClick={async () => {
+                    const hasChk = hddAssets.some(
+                      (a) => a.extension.toLowerCase() === '.chk' || a.relative_path.toLowerCase().endsWith('.chk'),
+                    );
+                    if (hasChk) {
+                      setChkWarningOpen(true);
+                      return;
+                    }
+                    setBulkBusy('boost');
+                    setError(null);
+                    try {
+                      await onBoostAllProject(project.id);
+                      await loadAssets();
+                      onFileChanged();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBulkBusy(null);
+                    }
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-2.5 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
+                >
+                  {bulkBusy === 'boost' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  )}
+                  {isTh
+                    ? `คัดลอกทั้งหมดขึ้น SSD (${hddAssets.length})`
+                    : `Copy all (${hddAssets.length})`}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleOpenFolder(project.root_path)}
@@ -283,6 +361,49 @@ export function ProjectDetailsModal({
               </button>
             </div>
           </div>
+
+          {chkWarningOpen && (
+            <div className="mt-3 flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-[var(--text-primary)]">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-amber-text)]" strokeWidth={1.5} />
+                <span>
+                  {isTh
+                    ? 'เกมนี้ใช้ไฟล์นามสกุล .chk (Unity VFS) ซึ่งตัวตรวจความสมบูรณ์ของเกมบางเกมอาจเห็น Symlink เป็น 0 byte และเข้าเกมไม่ได้ แนะนำให้ใช้ "อุ่นไฟล์เข้า RAM" หรือ "บีบอัด XPRESS8K" แทน'
+                    : 'This game uses .chk (Unity VFS) archives. Some integrity checkers treat NTFS file symlinks as 0 bytes and fail to launch. Consider Pre-warm RAM or XPRESS8K compression instead.'}
+                </span>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setChkWarningOpen(false)}
+                  className="h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {isTh ? 'ยกเลิก' : 'Cancel'}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setChkWarningOpen(false);
+                    if (!onBoostAllProject) return;
+                    setBulkBusy('boost');
+                    setError(null);
+                    try {
+                      await onBoostAllProject(project.id);
+                      await loadAssets();
+                      onFileChanged();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBulkBusy(null);
+                    }
+                  }}
+                  className="h-7 rounded-md bg-[var(--btn-primary-bg)] px-2.5 text-xs font-medium text-[var(--btn-primary-text)] hover:bg-[var(--btn-primary-hover)]"
+                >
+                  {isTh ? 'ยืนยันคัดลอกต่อ' : 'Proceed anyway'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {error && (
             <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-500">

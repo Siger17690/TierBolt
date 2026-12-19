@@ -87,17 +87,13 @@ pub struct BoostProjectResult {
     pub stopped_by_free_space_guardrail: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherProjectInfo {
     pub id: String,
     pub name: String,
     pub root_path: String,
     pub pinned: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_boost_on_exit: bool,
     pub on_hdd: bool,
     pub boosted_bytes: u64,
@@ -109,6 +105,13 @@ struct AutoBoostStartedEvent {
     project_id: String,
     project_name: String,
     root_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AutoBoostFailedEvent {
+    project_id: String,
+    project_name: String,
+    error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1897,7 +1900,9 @@ async fn prewarm_project_to_ram(
                 skipped_due_to_ram_limit = true;
                 break;
             }
-            if let Ok(mut f) = std::fs::File::open(&asset.path) {
+            let open_res = std::fs::File::open(&asset.path)
+                .or_else(|_| std::fs::read_link(&asset.path).and_then(std::fs::File::open));
+            if let Ok(mut f) = open_res {
                 let mut warmed_this_file = false;
                 while bytes_warmed < budget {
                     let remaining = (budget - bytes_warmed) as usize;
@@ -2318,7 +2323,7 @@ fn spawn_in_app_watcher(
                                             name: game_name,
                                             root_path: root_str,
                                             pinned: false,
-                                            auto_boost_on_exit: true,
+                                            auto_boost_on_exit: false,
                                             on_hdd: true,
                                             boosted_bytes: 0,
                                             total_size_bytes: total_bytes,
@@ -2549,6 +2554,14 @@ fn spawn_in_app_watcher(
                                     append_log(
                                         "ERROR",
                                         &format!("Auto-copy on exit failed for {}: {err}", proj.name),
+                                    );
+                                    let _ = app_clone.emit(
+                                        "auto-boost-failed",
+                                        AutoBoostFailedEvent {
+                                            project_id: proj.id,
+                                            project_name: proj.name,
+                                            error: err,
+                                        },
                                     );
                                 }
                             }
