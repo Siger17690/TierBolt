@@ -178,7 +178,9 @@ pub fn scan_directory(root: &Path, config: &ScanConfig) -> Result<Vec<ScannedAss
             }
 
             let (size_bytes, status) = if sym_meta.file_type().is_symlink() {
-                match fs::metadata(&path) {
+                match fs::metadata(&path)
+                    .or_else(|_| fs::read_link(&path).and_then(fs::metadata))
+                {
                     Ok(target_meta) => (target_meta.len(), TierStatus::BoostedOnSsd),
                     Err(_) => continue,
                 }

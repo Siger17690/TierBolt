@@ -87,15 +87,28 @@ pub struct BoostProjectResult {
     pub stopped_by_free_space_guardrail: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherProjectInfo {
     pub id: String,
     pub name: String,
     pub root_path: String,
     pub pinned: bool,
+    #[serde(default = "default_true")]
+    pub auto_boost_on_exit: bool,
     pub on_hdd: bool,
     pub boosted_bytes: u64,
     pub total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AutoBoostStartedEvent {
+    project_id: String,
+    project_name: String,
+    root_path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +128,7 @@ impl Default for SharedWatcherConfig {
             projects: Vec::new(),
             ignored_roots: Vec::new(),
             auto_watcher_enabled: true,
-            auto_boost_on_exit: true,
+            auto_boost_on_exit: false,
             ssd_cache_dir: PathBuf::from(r"C:\SmartTierCache"),
             ssd_quota_bytes: 50 * 1024 * 1024 * 1024,
             lru_cooldown_hours: 72,
@@ -2227,6 +2240,7 @@ fn spawn_in_app_watcher(
     app: tauri::AppHandle,
     watcher_config: Arc<Mutex<SharedWatcherConfig>>,
     active_project_ops: Arc<Mutex<HashSet<String>>>,
+    cancel_project_ops: Arc<Mutex<HashSet<String>>>,
     any_game_running: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
@@ -2304,6 +2318,7 @@ fn spawn_in_app_watcher(
                                             name: game_name,
                                             root_path: root_str,
                                             pinned: false,
+                                            auto_boost_on_exit: true,
                                             on_hdd: true,
                                             boosted_bytes: 0,
                                             total_size_bytes: total_bytes,
@@ -2405,9 +2420,10 @@ fn spawn_in_app_watcher(
 
             for proj_id in exited {
                 if let Some(proj) = pending_auto_boost.remove(&proj_id) {
-                    if cfg_snapshot.auto_boost_on_exit {
+                    if cfg_snapshot.auto_boost_on_exit && proj.auto_boost_on_exit {
                         let app_clone = app.clone();
                         let active_ops_clone = Arc::clone(&active_project_ops);
+                        let cancel_ops_clone = Arc::clone(&cancel_project_ops);
                         let ssd_cache_dir_str =
                             cfg_snapshot.ssd_cache_dir.to_string_lossy().to_string();
                         let ssd_quota_bytes = cfg_snapshot.ssd_quota_bytes;
@@ -2488,13 +2504,21 @@ fn spawn_in_app_watcher(
                             if let Ok(db) = JournalDb::open(&journal_path()) {
                                 let _ = db.validate_active_entries();
                             }
+                            let _ = app_clone.emit(
+                                "auto-boost-started",
+                                AutoBoostStartedEvent {
+                                    project_id: proj.id.clone(),
+                                    project_name: proj.name.clone(),
+                                    root_path: proj.root_path.clone(),
+                                },
+                            );
                             match execute_boost_project(
                                 &app_clone,
                                 proj.root_path.clone(),
                                 ssd_cache_dir_str,
                                 None,
                                 Some(ssd_quota_bytes),
-                                None,
+                                Some(&cancel_ops_clone),
                             ) {
                                 Ok(res) => {
                                     append_log(
@@ -2815,6 +2839,7 @@ pub fn run() {
                 app.handle().clone(),
                 state.watcher_config.clone(),
                 state.active_project_ops.clone(),
+                state.cancel_project_ops.clone(),
                 state.any_game_running.clone(),
             );
             Ok(())

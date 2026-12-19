@@ -39,6 +39,7 @@ export interface ProjectItem {
   last_accessed: number;
   last_played_at?: number;
   pinned?: boolean;
+  auto_boost_on_exit?: boolean;
   boost_coverage_pct?: number;
   cache_status?: 'healthy' | 'patched' | 'broken' | 'modified';
   is_playing?: boolean;
@@ -314,7 +315,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxQuotaGb: 50,
   minFileSizeMb: 100,
   autoWatcherEnabled: true,
-  autoBoostOnExit: true,
+  autoBoostOnExit: false,
   lruCooldownHours: 72,
   whitelistExtensions: [
     '.pak', '.vpk', '.archive', '.ucas', '.utoc', '.cas',
@@ -893,6 +894,16 @@ export const backend = {
     return updated;
   },
 
+  async toggleAutoBoostProject(projectId: string): Promise<ProjectItem[]> {
+    const updated = loadMockProjects().map((p) =>
+      p.id === projectId
+        ? { ...p, auto_boost_on_exit: p.auto_boost_on_exit === false }
+        : p,
+    );
+    saveMockProjects(updated);
+    return updated;
+  },
+
   async updateProjectThreshold(projectId: string, minFileSizeMb: number): Promise<ProjectItem[]> {
     const projects = loadMockProjects();
     const target = projects.find((p) => p.id === projectId);
@@ -1001,6 +1012,7 @@ export const backend = {
         name: p.name,
         root_path: p.root_path,
         pinned: Boolean(p.pinned),
+        auto_boost_on_exit: p.auto_boost_on_exit !== false,
         on_hdd: onHdd,
         boosted_bytes: Math.round(p.tiered_size_bytes || 0),
         total_size_bytes: Math.round(p.total_size_bytes || 0),
@@ -1009,7 +1021,7 @@ export const backend = {
     await invoke('sync_watcher_state', {
       projects: payload,
       ignoredRoots: loadIgnoredRoots(),
-      autoBoostOnExit: settings.autoBoostOnExit ?? true,
+      autoBoostOnExit: settings.autoBoostOnExit ?? false,
       autoWatcherEnabled: settings.autoWatcherEnabled ?? true,
       ssdCacheDir: settings.ssdCachePath,
       ssdQuotaBytes: Math.round(settings.maxQuotaGb * GB),

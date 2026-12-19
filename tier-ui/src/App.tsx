@@ -308,7 +308,22 @@ export default function App() {
       );
     });
 
+    register<{ project_id: string; project_name: string; root_path: string }>(
+      'auto-boost-started',
+      (payload) => {
+        setBusyProjectId(payload.project_id);
+        handleAppendActivity({
+          action: 'copy_ssd',
+          title: `Auto-copying to SSD Cache · ${payload.project_name}`,
+          detail: `${payload.root_path} (started after game exit)`,
+        });
+      },
+    );
+
     register<PostGameNotification>('post-game-notification', (payload) => {
+      setBusyProjectId((prev) => (prev === payload.project_id ? null : prev));
+      setCancellingProjectId((prev) => (prev === payload.project_id ? null : prev));
+      setTransferProgress(null);
       setPostGameNotice(payload);
       setProjects((prev) =>
         prev.map((p) => {
@@ -475,6 +490,11 @@ export default function App() {
 
   const handleTogglePinProject = async (id: string) => {
     const updated = await backend.togglePinProject(id);
+    setProjects(updated);
+  };
+
+  const handleToggleAutoBoostProject = async (id: string) => {
+    const updated = await backend.toggleAutoBoostProject(id);
     setProjects(updated);
   };
 
@@ -723,6 +743,7 @@ export default function App() {
               onAddProject={handleAddProject}
               onRemoveProject={handleRemoveProject}
               onTogglePinProject={handleTogglePinProject}
+              onToggleAutoBoostProject={handleToggleAutoBoostProject}
               onUpdateProjectThreshold={handleUpdateProjectThreshold}
               onPrewarmProject={handlePrewarmProject}
               onRefresh={refreshAll}

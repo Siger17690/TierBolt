@@ -56,6 +56,7 @@ interface LibraryViewProps {
   onAddProject: (project: ProjectItem) => Promise<void>;
   onRemoveProject: (id: string) => Promise<void>;
   onTogglePinProject: (id: string) => Promise<void>;
+  onToggleAutoBoostProject?: (id: string) => Promise<void>;
   onUpdateProjectThreshold: (id: string, minFileSizeMb: number) => Promise<void>;
   onPrewarmProject: (id: string) => Promise<PrewarmResult | null>;
   onRefresh?: () => Promise<void> | void;
@@ -77,6 +78,7 @@ export function LibraryView({
   onAddProject,
   onRemoveProject,
   onTogglePinProject,
+  onToggleAutoBoostProject,
   onUpdateProjectThreshold,
   onPrewarmProject,
   onRefresh,
@@ -496,6 +498,35 @@ export function LibraryView({
                     <Pin className="h-3.5 w-3.5" strokeWidth={1.5} />
                     {proj.pinned ? t(settings.language, 'lib.pinned') : t(settings.language, 'lib.pin')}
                   </button>
+                  {onToggleAutoBoostProject && (
+                    <button
+                      type="button"
+                      onClick={() => void onToggleAutoBoostProject(proj.id)}
+                      disabled={isBusy}
+                      title={
+                        proj.auto_boost_on_exit !== false
+                          ? settings.language === 'th'
+                            ? 'เปิดการคัดลอกขึ้น SSD อัตโนมัติหลังออกจากเกมนี้ (คลิกเพื่อปิด)'
+                            : 'Auto-copy on exit enabled for this game (click to disable)'
+                          : settings.language === 'th'
+                            ? 'ปิดการคัดลอกขึ้น SSD อัตโนมัติสำหรับเกมนี้ (คลิกเพื่อเปิด)'
+                            : 'Auto-copy on exit disabled for this game (click to enable)'
+                      }
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                        proj.auto_boost_on_exit !== false
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                          : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      {settings.language === 'th'
+                        ? proj.auto_boost_on_exit !== false
+                          ? 'ย้ายอัตโนมัติ: เปิด'
+                          : 'ย้ายอัตโนมัติ: ปิด'
+                        : proj.auto_boost_on_exit !== false
+                          ? 'Auto-copy: ON'
+                          : 'Auto-copy: OFF'}
+                    </button>
+                  )}
                   {!isBoosted ? (
                     <button
                       onClick={() => onBoostProject(proj.id)}
