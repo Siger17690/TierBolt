@@ -100,6 +100,27 @@ function loadTelemetryCache(): TelemetryCache {
   };
 }
 
+export interface PrewarmedGameEntry {
+  projectId: string;
+  projectName: string;
+  filesWarmed: number;
+  bytesWarmed: number;
+  availableRamBeforeBytes: number;
+  warmedAt: number;
+}
+
+const PREWARMED_STORAGE_KEY = 'tierbolt.ui.prewarmedGames.v1';
+
+function loadPrewarmedGames(): PrewarmedGameEntry[] {
+  try {
+    const raw = sessionStorage.getItem(PREWARMED_STORAGE_KEY);
+    if (raw) return JSON.parse(raw) as PrewarmedGameEntry[];
+  } catch {
+    // ignore corrupt session cache
+  }
+  return [];
+}
+
 export default function App() {
   const [initialCache] = useState<TelemetryCache>(() => loadTelemetryCache());
   const [activeTab, setActiveTab] = useState<TabId>(() => loadInitialTab());
@@ -119,6 +140,9 @@ export default function App() {
   const [postGameNotice, setPostGameNotice] = useState<PostGameNotification | null>(null);
   const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [activityLog, setActivityLog] = useState<ActivityLogItem[]>(() => loadActivityLog());
+  const [prewarmedGames, setPrewarmedGames] = useState<PrewarmedGameEntry[]>(() =>
+    loadPrewarmedGames(),
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const handleAppendActivity = useCallback(
@@ -519,6 +543,23 @@ export default function App() {
     try {
       const res = await backend.prewarmProjectToRam(id);
       const proj = projects.find((p) => p.id === id);
+      const entry: PrewarmedGameEntry = {
+        projectId: id,
+        projectName: proj?.name ?? 'Game',
+        filesWarmed: res.files_warmed,
+        bytesWarmed: res.bytes_warmed,
+        availableRamBeforeBytes: res.available_ram_before_bytes,
+        warmedAt: Math.floor(Date.now() / 1000),
+      };
+      setPrewarmedGames((prev) => {
+        const next = [entry, ...prev.filter((item) => item.projectId !== id)];
+        try {
+          sessionStorage.setItem(PREWARMED_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       handleAppendActivity({
         action: 'copy_ssd',
         title: `Pre-warm to RAM · ${proj?.name ?? 'Game'}`,
@@ -649,7 +690,7 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-6 lg:p-8">
-        <div className="mx-auto max-w-6xl">
+        <div className="mx-auto max-w-[1440px]">
           {postGameNotice && (
             <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-[var(--bg-surface)] p-4 text-xs">
               <div className="space-y-1">
@@ -714,6 +755,15 @@ export default function App() {
               settings={settings}
               shaderCache={shaderCache}
               activityLog={activityLog}
+              prewarmedGames={prewarmedGames}
+              onClearPrewarmed={() => {
+                setPrewarmedGames([]);
+                try {
+                  sessionStorage.removeItem(PREWARMED_STORAGE_KEY);
+                } catch {
+                  // ignore
+                }
+              }}
               onAppendActivity={handleAppendActivity}
               onClearActivity={handleClearActivity}
               onRestoreProject={handleRestoreProject}

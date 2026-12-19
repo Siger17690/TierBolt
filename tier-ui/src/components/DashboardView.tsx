@@ -12,7 +12,9 @@ import {
   RefreshCw,
   ChevronLeft,
   ChevronRight,
+  Flame,
 } from 'lucide-react';
+import type { PrewarmedGameEntry } from '../App';
 import { explainDiagnosticError, type DiagnosticExplanation } from '@tierbolt/tier-ai';
 import {
   backend,
@@ -40,6 +42,8 @@ interface DashboardViewProps {
   settings: AppSettings;
   shaderCache: ShaderCacheEntry[];
   activityLog: ActivityLogItem[];
+  prewarmedGames?: PrewarmedGameEntry[];
+  onClearPrewarmed?: () => void;
   onAppendActivity: (entry: Omit<ActivityLogItem, 'id' | 'timestamp'>) => void;
   onClearActivity: () => void;
   onRestoreProject: (id: string) => Promise<void>;
@@ -75,6 +79,8 @@ export function DashboardView({
   settings,
   shaderCache,
   activityLog,
+  prewarmedGames = [],
+  onClearPrewarmed,
   onAppendActivity,
   onClearActivity,
   onRestoreProject,
@@ -454,8 +460,8 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* Before vs After + Quick 64 MB Benchmark */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      {/* Before vs After + Storage Impact + RAM Pre-warm */}
+      <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
         {/* Read Speed Before vs After */}
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -607,8 +613,100 @@ export function DashboardView({
             </p>
           </div>
         </div>
+
+        {/* RAM Pre-warm (Standby Cache) */}
+        {(() => {
+          const isTh = settings.language === 'th';
+          const totalPrewarmedBytes = prewarmedGames.reduce((acc, g) => acc + g.bytesWarmed, 0);
+          const totalPrewarmedFiles = prewarmedGames.reduce((acc, g) => acc + g.filesWarmed, 0);
+          return (
+            <div className="flex flex-col rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 lg:col-span-2 xl:col-span-1">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Flame className="h-4 w-4 shrink-0 text-[var(--accent-amber-text)]" strokeWidth={1.5} />
+                  <div>
+                    <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                      {isTh ? 'อุ่นไฟล์เข้า RAM (Standby)' : 'RAM Pre-warm (Standby)'}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      {isTh
+                        ? 'ไฟล์เกมที่อ่านรอไว้ใน RAM (0 TBW · ล้างเมื่อรีสตาร์ต)'
+                        : 'Game assets cached in Windows Standby RAM (0 TBW)'}
+                    </p>
+                  </div>
+                </div>
+                {prewarmedGames.length > 0 && onClearPrewarmed && (
+                  <button
+                    type="button"
+                    onClick={onClearPrewarmed}
+                    className="h-7 shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    {isTh ? 'ล้างรายการ' : 'Clear'}
+                  </button>
+                )}
+              </div>
+
+              <div className="mt-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isTh ? 'ใช้ RAM อุ่นไฟล์แล้ว (รอบนี้)' : 'Pre-warmed in RAM (session)'}
+                </div>
+                <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-lg font-medium text-[var(--accent-amber-text)]">
+                    {formatBytes(totalPrewarmedBytes)}
+                  </span>
+                  <span className="text-xs text-[var(--text-muted)]">
+                    {prewarmedGames.length} {isTh ? 'เกม' : 'game(s)'} · {totalPrewarmedFiles}{' '}
+                    {isTh ? 'ไฟล์' : 'file(s)'}
+                  </span>
+                </div>
+              </div>
+
+              {prewarmedGames.length === 0 ? (
+                <div className="mt-3 flex flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-hairline)] p-4 text-center text-xs text-[var(--text-muted)]">
+                  {isTh
+                    ? 'ยังไม่ได้อุ่นไฟล์เกมใด กดปุ่ม อุ่นไฟล์เข้า RAM ในหน้าคลังเกมก่อนเปิดเกมได้เลย'
+                    : 'No games pre-warmed yet. Click Pre-warm RAM in Library before launching a game.'}
+                </div>
+              ) : (
+                <div className="mt-3 max-h-40 divide-y divide-[var(--border-subtle)] overflow-y-auto pr-1">
+                  {prewarmedGames.map((item) => (
+                    <div
+                      key={item.projectId}
+                      className="flex items-center justify-between gap-2 py-2 first:pt-0 last:pb-0 text-xs"
+                    >
+                      <div className="min-w-0">
+                        {onOpenProjectDetails ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenProjectDetails(item.projectId)}
+                            className="truncate text-left font-medium text-[var(--text-primary)] hover:underline"
+                          >
+                            {item.projectName}
+                          </button>
+                        ) : (
+                          <div className="truncate font-medium text-[var(--text-primary)]">
+                            {item.projectName}
+                          </div>
+                        )}
+                        <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                          {item.filesWarmed} {isTh ? 'ไฟล์' : 'files'} ·{' '}
+                          {formatRelativeTime(item.warmedAt)}
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono font-medium tabular-nums text-[var(--accent-amber-text)]">
+                        {formatBytes(item.bytesWarmed)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
+      {/* Game & Project Locations + Recent Activity Side-by-Side */}
+      <div className="grid items-start gap-4 xl:grid-cols-2">
       {/* Game & Project Locations Summary */}
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
         <div className="flex items-center justify-between">
@@ -744,44 +842,6 @@ export function DashboardView({
         )}
       </div>
 
-      {/* Shader Cache Health Check */}
-      {shaderCache.length > 0 && (
-        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-medium text-[var(--text-primary)]">
-                {t(settings.language, 'dash.shaderTitle')}
-              </h2>
-              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                {t(settings.language, 'dash.shaderSub')}
-              </p>
-            </div>
-          </div>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {shaderCache.map((sc) => (
-              <div
-                key={sc.name}
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-[var(--text-primary)]">{sc.name}</span>
-                  <span
-                    className={`font-mono text-[10px] ${
-                      sc.exists && sc.on_ssd ? 'text-emerald-500' : 'text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {sc.exists ? (sc.on_ssd ? `${sc.drive_letter} SSD` : `${sc.drive_letter} HDD`) : 'Not found'}
-                  </span>
-                </div>
-                <div className="mt-1.5 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-                  {sc.exists ? formatBytes(sc.size_bytes) : '—'}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* Recent Activity Log */}
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
         <div className="flex items-center justify-between">
@@ -836,6 +896,45 @@ export function DashboardView({
           </>
         )}
       </div>
+      </div>
+
+      {/* Shader Cache Health Check */}
+      {shaderCache.length > 0 && (
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                {t(settings.language, 'dash.shaderTitle')}
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                {t(settings.language, 'dash.shaderSub')}
+              </p>
+            </div>
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {shaderCache.map((sc) => (
+              <div
+                key={sc.name}
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--text-primary)]">{sc.name}</span>
+                  <span
+                    className={`font-mono text-[10px] ${
+                      sc.exists && sc.on_ssd ? 'text-emerald-500' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {sc.exists ? (sc.on_ssd ? `${sc.drive_letter} SSD` : `${sc.drive_letter} HDD`) : 'Not found'}
+                  </span>
+                </div>
+                <div className="mt-1.5 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+                  {sc.exists ? formatBytes(sc.size_bytes) : '—'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

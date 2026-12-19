@@ -84,6 +84,7 @@ export function LibraryView({
   onRefresh,
   onAppendActivity,
 }: LibraryViewProps) {
+  const isTh = settings.language === 'th';
   const [detailsProject, setDetailsProject] = useState<ProjectItem | null>(null);
 
   useEffect(() => {
@@ -231,7 +232,7 @@ export function LibraryView({
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--accent-amber-text)]">
           <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
-          Transferring
+          {isTh ? 'กำลังโอนย้าย...' : 'Transferring'}
         </span>
       );
     }
@@ -239,22 +240,23 @@ export function LibraryView({
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-primary)]">
           <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-          Boosted on SSD
+          {isTh ? 'อยู่บน SSD Cache' : 'Boosted on SSD'}
         </span>
       );
     }
     if (isCompressedStatus(proj.status)) {
+      const algo = proj.status.Compressed.toUpperCase();
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-secondary)]">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          Compressed ({proj.status.Compressed.toUpperCase()})
+          {isTh ? `บีบอัดแล้ว (${algo})` : `Compressed (${algo})`}
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-muted)]">
         <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
-        On HDD
+        {isTh ? 'อยู่บน HDD' : 'On HDD'}
       </span>
     );
   };
@@ -315,10 +317,14 @@ export function LibraryView({
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-sm font-medium text-[var(--text-primary)]">
-                Detected installed games ({discoveredGames.length})
+                {isTh
+                  ? `พบเกมที่ติดตั้งไว้ (${discoveredGames.length})`
+                  : `Detected installed games (${discoveredGames.length})`}
               </h2>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                Scanned from Steam libraries and Epic Games manifests on this PC
+                {isTh
+                  ? 'สแกนจากคลังเกม Steam และ Epic Games ในเครื่องนี้'
+                  : 'Scanned from Steam libraries and Epic Games manifests on this PC'}
               </p>
             </div>
             <button
@@ -332,7 +338,9 @@ export function LibraryView({
 
           {discoveredGames.length === 0 ? (
             <p className="mt-3 text-xs text-[var(--text-muted)]">
-              No Steam or Epic Games installations were found in standard directories. Use Add folder to browse manually
+              {isTh
+                ? 'ไม่พบโฟลเดอร์เกม Steam หรือ Epic Games ในตำแหน่งมาตรฐาน สามารถกดปุ่ม เพิ่มโฟลเดอร์ เพื่อเลือกเองได้'
+                : 'No Steam or Epic Games installations were found in standard directories. Use Add folder to browse manually'}
             </p>
           ) : (
             <div className="mt-3 grid gap-2 sm:grid-cols-2">
@@ -352,7 +360,7 @@ export function LibraryView({
                     onClick={() => void handleSelectDiscoveredGame(g)}
                     className="h-7 shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    Scan &amp; add
+                    {isTh ? 'สแกนและเพิ่ม' : 'Scan & add'}
                   </button>
                 </div>
               ))}
@@ -365,9 +373,13 @@ export function LibraryView({
       <div className="space-y-3">
         {projects.length === 0 && (
           <div className="rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] p-8 text-center">
-            <div className="text-sm font-medium text-[var(--text-primary)]">No projects added yet</div>
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              {isTh ? 'ยังไม่มีเกมหรือโปรเจกต์ในคลัง' : 'No projects added yet'}
+            </div>
             <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              Click Auto-detect games to scan Steam/Epic libraries or Add folder to browse manually
+              {isTh
+                ? 'กด ค้นหาเกมอัตโนมัติ เพื่อสแกน Steam/Epic หรือกด เพิ่มโฟลเดอร์ เพื่อเลือกเอง'
+                : 'Click Auto-detect games to scan Steam/Epic libraries or Add folder to browse manually'}
             </p>
           </div>
         )}
@@ -411,15 +423,15 @@ export function LibraryView({
                       {proj.pinned && (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-amber-text)]">
                           <Pin className="h-2.5 w-2.5" strokeWidth={1.5} />
-                          Pinned
+                          {isTh ? 'ปักหมุดแล้ว' : 'Pinned'}
                         </span>
                       )}
                       {proj.is_playing && (
                         <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-500">
-                          Playing now
+                          {isTh ? 'กำลังเล่นอยู่' : 'Playing now'}
                         </span>
                       )}
-                      {proj.detected_engine && (
+                      {proj.detected_engine && proj.detected_engine !== 'Unknown' && (
                         <span className="font-mono text-xs text-[var(--text-muted)]">
                           {proj.detected_engine}
                         </span>
@@ -428,14 +440,16 @@ export function LibraryView({
                     <p className="mt-1 truncate font-mono text-xs text-[var(--text-muted)]">{proj.root_path}</p>
                     <div className="mt-2 flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums text-[var(--text-muted)]">
                       <span>
-                        Total <span className="text-[var(--text-secondary)]">{formatBytes(proj.total_size_bytes)}</span>
+                        {isTh ? 'ขนาดรวม' : 'Total'}{' '}
+                        <span className="text-[var(--text-secondary)]">{formatBytes(proj.total_size_bytes)}</span>
                       </span>
                       <span>
-                        Assets <span className="text-[var(--text-secondary)]">{proj.asset_count}</span>
+                        {isTh ? 'ไฟล์' : 'Assets'}{' '}
+                        <span className="text-[var(--text-secondary)]">{proj.asset_count}</span>
                       </span>
                       {proj.tiered_size_bytes > 0 && (
                         <span>
-                          SSD Cache{' '}
+                          {isTh ? 'บน SSD' : 'SSD Cache'}{' '}
                           <span className="text-[var(--accent-amber-text)]">
                             {formatBytes(proj.tiered_size_bytes)}
                             {proj.boost_coverage_pct !== undefined && proj.boost_coverage_pct < 99.5
@@ -446,10 +460,14 @@ export function LibraryView({
                       )}
                       {proj.compression_saved_bytes && proj.compression_saved_bytes > 0 ? (
                         <span>
-                          Saved <span className="text-emerald-500">{formatBytes(proj.compression_saved_bytes)}</span>
+                          {isTh ? 'ประหยัดได้' : 'Saved'}{' '}
+                          <span className="text-emerald-500">{formatBytes(proj.compression_saved_bytes)}</span>
                         </span>
                       ) : null}
-                      <span>Last played: {formatRelativeTime(proj.last_played_at ?? proj.last_accessed)}</span>
+                      <span>
+                        {isTh ? 'เล่นล่าสุด:' : 'Last played:'}{' '}
+                        {formatRelativeTime(proj.last_played_at ?? proj.last_accessed)}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -461,7 +479,11 @@ export function LibraryView({
                     disabled={isBusy}
                     value={proj.min_file_size_mb ?? settings.minFileSizeMb}
                     onChange={(e) => void onUpdateProjectThreshold(proj.id, Number(e.target.value))}
-                    title="Minimum file size to scan/cache for this game (use 10-20 MB for Unity/Gacha games)"
+                    title={
+                      isTh
+                        ? 'เกณฑ์ขนาดไฟล์ขั้นต่ำที่จะสแกน/จัดการสำหรับเกมนี้ (ใช้ 10–20 MB สำหรับเกม Unity/Gacha)'
+                        : 'Minimum file size to scan/cache for this game (use 10-20 MB for Unity/Gacha games)'
+                    }
                     className="h-8 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2 font-mono text-xs text-[var(--text-secondary)] focus:outline-none disabled:opacity-50"
                   >
                     <option value={100}>&ge; 100 MB</option>
@@ -473,13 +495,19 @@ export function LibraryView({
                       void onPrewarmProject(proj.id).then((res) => {
                         if (res) {
                           setPrewarmNotice(
-                            `Pre-warmed ${proj.name}: ${formatBytes(res.bytes_warmed)} (${res.files_warmed} files) into Standby RAM · ${formatBytes(res.available_ram_before_bytes)} RAM was free`,
+                            isTh
+                              ? `อุ่นไฟล์ ${proj.name} เข้า Standby RAM แล้ว ${formatBytes(res.bytes_warmed)} (${res.files_warmed} ไฟล์) · RAM ว่างขณะนั้น ${formatBytes(res.available_ram_before_bytes)}`
+                              : `Pre-warmed ${proj.name}: ${formatBytes(res.bytes_warmed)} (${res.files_warmed} files) into Standby RAM · ${formatBytes(res.available_ram_before_bytes)} RAM was free`,
                           );
                         }
                       })
                     }
                     disabled={isBusy}
-                    title="Read game assets into Windows Standby RAM before launch (zero SSD writes)"
+                    title={
+                      isTh
+                        ? 'อ่านไฟล์ Asset ใหญ่เข้า Windows Standby RAM ล่วงหน้าก่อนเปิดเกม (ไม่เขียนลง SSD)'
+                        : 'Read game assets into Windows Standby RAM before launch (zero SSD writes)'
+                    }
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                   >
                     <Flame className="h-3.5 w-3.5 text-[var(--accent-amber-text)]" strokeWidth={1.5} />
@@ -488,7 +516,15 @@ export function LibraryView({
                   <button
                     onClick={() => void onTogglePinProject(proj.id)}
                     disabled={isBusy}
-                    title={proj.pinned ? 'Unpin game (allow LRU eviction)' : 'Pin game (protect from LRU eviction)'}
+                    title={
+                      isTh
+                        ? proj.pinned
+                          ? 'เลิกปักหมุด (อนุญาตให้ LRU ล้างออกเมื่อไม่ได้เล่น)'
+                          : 'ปักหมุดเกมนี้ (ป้องกันไม่ให้ LRU ล้างออกจาก SSD)'
+                        : proj.pinned
+                          ? 'Unpin game (allow LRU eviction)'
+                          : 'Pin game (protect from LRU eviction)'
+                    }
                     className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                       proj.pinned
                         ? 'border-amber-500/40 bg-amber-500/10 text-[var(--accent-amber-text)]'
@@ -531,6 +567,11 @@ export function LibraryView({
                     <button
                       onClick={() => onBoostProject(proj.id)}
                       disabled={isBusy}
+                      title={
+                        isTh
+                          ? 'คัดลอกไฟล์ Asset ใหญ่ขึ้น SSD Cache แล้วสร้าง NTFS Symlink (เร่งความเร็วโหลด)'
+                          : 'Copy heavy assets to SSD Cache via NTFS Symlinks for faster loading'
+                      }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -540,6 +581,11 @@ export function LibraryView({
                     <button
                       onClick={() => onRestoreProject(proj.id)}
                       disabled={isBusy}
+                      title={
+                        isTh
+                          ? 'คืนไฟล์จาก SSD Cache กลับไปไว้บน HDD ตามเดิมและลบ Symlink'
+                          : 'Restore cached files from SSD back to HDD and remove symlinks'
+                      }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
@@ -551,6 +597,11 @@ export function LibraryView({
                     <button
                       onClick={() => onCompressProject(proj.id, 'Xpress8k')}
                       disabled={isBusy}
+                      title={
+                        isTh
+                          ? 'บีบอัดไฟล์เกมบน HDD ด้วย Windows XPRESS8K เพื่อประหยัดพื้นที่ (ไม่ใช้พื้นที่ SSD)'
+                          : 'Compress game assets on HDD with Windows XPRESS8K to save space (0 SSD usage)'
+                      }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
                       <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
@@ -579,7 +630,11 @@ export function LibraryView({
                   <button
                     onClick={() => onRemoveProject(proj.id)}
                     disabled={isBusy}
-                    title="Remove from library"
+                    title={
+                      isTh
+                        ? 'นำออกจากรายการ (ไม่ลบไฟล์เกมจริง)'
+                        : 'Remove from library (does not delete game files)'
+                    }
                     aria-label={`Remove ${proj.name} from library`}
                     className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                   >
