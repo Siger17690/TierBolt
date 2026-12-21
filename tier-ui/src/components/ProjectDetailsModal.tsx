@@ -18,6 +18,7 @@ import {
   formatRelativeTime,
   type ActivityLogItem,
   type AppSettings,
+  type AssetFolderInfo,
   type ProjectItem,
   type ScannedAsset,
 } from '../lib/backend';
@@ -63,6 +64,10 @@ export function ProjectDetailsModal({
   const [busyRelPath, setBusyRelPath] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState<'boost' | 'restore' | null>(null);
   const [chkWarningOpen, setChkWarningOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<'files' | 'folders'>('files');
+  const [folders, setFolders] = useState<AssetFolderInfo[]>([]);
+  const [foldersLoading, setFoldersLoading] = useState(false);
+  const [busyFolderDir, setBusyFolderDir] = useState<string | null>(null);
 
   const ssdGameCacheDir = useMemo(() => {
     const base = settings.ssdCachePath.replace(/[\\/]+$/, '');
@@ -92,6 +97,65 @@ export function ProjectDetailsModal({
   useEffect(() => {
     void loadAssets();
   }, [loadAssets]);
+
+  const loadFolders = useCallback(async () => {
+    setFoldersLoading(true);
+    setError(null);
+    try {
+      const list = await backend.listAssetFolders(project);
+      setFolders(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFoldersLoading(false);
+    }
+  }, [project]);
+
+  useEffect(() => {
+    if (viewMode === 'folders') {
+      void loadFolders();
+    }
+  }, [viewMode, loadFolders]);
+
+  const handleBoostFolder = async (folder: AssetFolderInfo) => {
+    setBusyFolderDir(folder.relative_dir);
+    setError(null);
+    try {
+      const bytes = await backend.boostFolderJunction(project, folder.relative_dir);
+      onAppendActivity?.({
+        action: 'copy_ssd',
+        title: `Junction folder to SSD · ${project.name}`,
+        detail: `${folder.relative_dir} (${formatBytes(bytes || folder.total_bytes)})`,
+      });
+      await loadFolders();
+      await loadAssets();
+      onFileChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyFolderDir(null);
+    }
+  };
+
+  const handleRestoreFolder = async (folder: AssetFolderInfo) => {
+    setBusyFolderDir(folder.relative_dir);
+    setError(null);
+    try {
+      const bytes = await backend.restoreFolderJunction(project, folder.relative_dir);
+      onAppendActivity?.({
+        action: 'restore_hdd',
+        title: `Restored junction folder · ${project.name}`,
+        detail: `${folder.relative_dir} (${formatBytes(bytes || folder.total_bytes)})`,
+      });
+      await loadFolders();
+      await loadAssets();
+      onFileChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyFolderDir(null);
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -413,49 +477,182 @@ export function ProjectDetailsModal({
           )}
         </div>
 
-        {/* Filter & Search Bar */}
+        {/* View Mode + Filter & Search Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-5 py-3">
-          <div className="flex items-center gap-1.5">
-            {(
-              [
-                { id: 'all', label: `${isTh ? 'ทั้งหมด' : 'All'} (${assets.length})` },
-                { id: 'ssd', label: `${isTh ? 'บน SSD' : 'On SSD'} (${ssdAssets.length})` },
-                { id: 'hdd', label: `${isTh ? 'บน HDD' : 'On HDD'} (${hddAssets.length})` },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setFilter(tab.id)}
-                className={`h-7 rounded-md border px-2.5 font-mono text-xs transition-colors ${
-                  filter === tab.id
-                    ? 'border-[var(--btn-primary-bg)] bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
-                    : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('files')}
+              className={`h-7 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                viewMode === 'files'
+                  ? 'border-[var(--btn-primary-bg)] bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {isTh ? 'รายไฟล์' : 'Files'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('folders')}
+              title={
+                isTh
+                  ? 'โหมดลิงก์ระดับโฟลเดอร์ (NTFS Junction) คงขนาดไฟล์จริงไว้สำหรับเกม Unity VFS (.chk)'
+                  : 'NTFS Directory Junction mode preserves real file sizes for Unity VFS (.chk) games'
+              }
+              className={`h-7 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                viewMode === 'folders'
+                  ? 'border-[var(--btn-primary-bg)] bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {isTh ? 'โฟลเดอร์ (Junction)' : 'Folders (Junction)'}
+            </button>
+            {viewMode === 'files' && (
+              <>
+                <span className="mx-1 h-4 w-px bg-[var(--border-hairline)]" />
+                {(
+                  [
+                    { id: 'all', label: `${isTh ? 'ทั้งหมด' : 'All'} (${assets.length})` },
+                    { id: 'ssd', label: `${isTh ? 'บน SSD' : 'On SSD'} (${ssdAssets.length})` },
+                    { id: 'hdd', label: `${isTh ? 'บน HDD' : 'On HDD'} (${hddAssets.length})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilter(tab.id)}
+                    className={`h-7 rounded-md border px-2.5 font-mono text-xs transition-colors ${
+                      filter === tab.id
+                        ? 'border-[var(--btn-primary-bg)] bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </>
+            )}
           </div>
 
-          <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
-            <Search
-              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
-              strokeWidth={1.5}
-            />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={isTh ? 'ค้นหาชื่อไฟล์...' : 'Filter by filename...'}
-              className="h-7 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-8 pr-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--text-secondary)] focus:outline-none"
-            />
-          </div>
+          {viewMode === 'files' && (
+            <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+                strokeWidth={1.5}
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={isTh ? 'ค้นหาชื่อไฟล์...' : 'Filter by filename...'}
+                className="h-7 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-8 pr-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--text-secondary)] focus:outline-none"
+              />
+            </div>
+          )}
         </div>
 
-        {/* File List */}
+        {/* File or Folder List */}
         <div className="flex-1 overflow-y-auto px-5 py-3">
-          {loading ? (
+          {viewMode === 'folders' ? (
+            foldersLoading ? (
+              <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+                {isTh ? 'กำลังจัดกลุ่มโฟลเดอร์ Asset...' : 'Grouping asset folders...'}
+              </div>
+            ) : folders.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[var(--border-hairline)] py-10 text-center text-xs text-[var(--text-muted)]">
+                {isTh ? 'ไม่พบโฟลเดอร์ย่อยที่มีไฟล์ Asset' : 'No asset subdirectories found'}
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {folders.map((folder) => {
+                  const isBusy = busyFolderDir === folder.relative_dir;
+                  return (
+                    <div
+                      key={folder.relative_dir}
+                      className="flex flex-col gap-2 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              folder.is_junction ? 'bg-amber-500' : 'bg-[var(--text-muted)]'
+                            }`}
+                          />
+                          <span
+                            className="truncate font-mono text-xs text-[var(--text-primary)]"
+                            title={folder.relative_dir}
+                          >
+                            {folder.relative_dir}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 pl-3.5 font-mono text-[11px] text-[var(--text-muted)]">
+                          <span>{formatBytes(folder.total_bytes)}</span>
+                          <span>·</span>
+                          <span>
+                            {folder.file_count} {isTh ? 'ไฟล์' : 'files'}
+                          </span>
+                          <span>·</span>
+                          <span className={folder.is_junction ? 'text-[var(--accent-amber-text)]' : ''}>
+                            {folder.is_junction
+                              ? isTh
+                                ? 'Junction บน SSD'
+                                : 'Junction on SSD'
+                              : isTh
+                                ? 'อยู่บน HDD'
+                                : 'On HDD'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="shrink-0 pl-3.5 sm:pl-0">
+                        {folder.is_junction ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreFolder(folder)}
+                            disabled={busyFolderDir !== null}
+                            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.5} />
+                            ) : (
+                              <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                            )}
+                            {isBusy
+                              ? isTh
+                                ? 'กำลังคืน...'
+                                : 'Restoring...'
+                              : isTh
+                                ? 'คืนโฟลเดอร์กลับ HDD'
+                                : 'Restore folder'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleBoostFolder(folder)}
+                            disabled={busyFolderDir !== null}
+                            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-2.5 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.5} />
+                            ) : (
+                              <FolderOpen className="h-3 w-3" strokeWidth={1.5} />
+                            )}
+                            {isBusy
+                              ? isTh
+                                ? 'กำลังย้าย...'
+                                : 'Moving...'
+                              : isTh
+                                ? 'ย้ายขึ้น SSD (Junction)'
+                                : 'Move to SSD (Junction)'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-muted)]">
               <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
               {isTh ? 'กำลังสแกนไฟล์ในโฟลเดอร์เกม...' : 'Scanning game assets...'}

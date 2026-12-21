@@ -202,25 +202,26 @@ export default function App() {
   };
 
   const refreshAll = useCallback(async () => {
-    try {
-      const [nextStats, nextProjects, nextRam, nextRecovery, nextRuntime, nextDrives, nextShaders] =
-        await Promise.all([
-          backend.getDashboardStats(),
-          backend.getProjects(),
-          backend.getRamDiskStatus(),
-          backend.getRecoveryStatus(),
-          backend.getRuntimeInfo(),
-          backend.getStorageDrives(),
-          backend.getShaderCacheHealth(),
-        ]);
-      setStats(nextStats);
-      setProjects(nextProjects);
-      setRamDisk(nextRam);
-      setRecovery(nextRecovery);
-      setRuntimeInfo(nextRuntime);
-      setDrives(nextDrives);
-      setShaderCache(nextShaders);
-    } catch (err) {
+    const results = await Promise.allSettled([
+      backend.getDashboardStats(),
+      backend.getProjects(),
+      backend.getRamDiskStatus(),
+      backend.getRecoveryStatus(),
+      backend.getRuntimeInfo(),
+      backend.getStorageDrives(),
+      backend.getShaderCacheHealth(),
+    ]);
+    if (results[0].status === 'fulfilled') setStats(results[0].value);
+    if (results[1].status === 'fulfilled') setProjects(results[1].value);
+    if (results[2].status === 'fulfilled') setRamDisk(results[2].value);
+    if (results[3].status === 'fulfilled') setRecovery(results[3].value);
+    if (results[4].status === 'fulfilled') setRuntimeInfo(results[4].value);
+    if (results[5].status === 'fulfilled') setDrives(results[5].value);
+    if (results[6].status === 'fulfilled') setShaderCache(results[6].value);
+
+    const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (firstRejected) {
+      const err = firstRejected.reason;
       setErrorMessage(err instanceof Error ? err.message : String(err));
     }
   }, []);

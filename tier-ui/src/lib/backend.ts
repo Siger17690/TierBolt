@@ -28,6 +28,13 @@ export interface ScannedAsset {
   status: TierStatus;
 }
 
+export interface AssetFolderInfo {
+  relative_dir: string;
+  file_count: number;
+  total_bytes: number;
+  is_junction: boolean;
+}
+
 export interface ProjectItem {
   id: string;
   name: string;
@@ -783,6 +790,42 @@ export const backend = {
       return invoke<number>('restore_single_file', {
         projectRoot: project.root_path,
         relativePath,
+        ssdCacheRoot: settings.ssdCachePath,
+      });
+    }
+    return 0;
+  },
+
+  async listAssetFolders(project: ProjectItem): Promise<AssetFolderInfo[]> {
+    const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<AssetFolderInfo[]>('list_asset_folders', {
+        projectRoot: project.root_path,
+        config: buildScanConfig(settings, project.min_file_size_mb),
+      });
+    }
+    return [];
+  },
+
+  async boostFolderJunction(project: ProjectItem, relativeDir: string): Promise<number> {
+    const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<number>('boost_folder_junction', {
+        projectRoot: project.root_path,
+        relativeDir,
+        ssdCacheRoot: settings.ssdCachePath,
+        quotaBytes: settings.maxQuotaGb * GB,
+      });
+    }
+    return 0;
+  },
+
+  async restoreFolderJunction(project: ProjectItem, relativeDir: string): Promise<number> {
+    const settings = loadSettings();
+    if (isTauriRuntime()) {
+      return invoke<number>('restore_folder_junction', {
+        projectRoot: project.root_path,
+        relativeDir,
         ssdCacheRoot: settings.ssdCachePath,
       });
     }

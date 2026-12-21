@@ -933,6 +933,378 @@ async fn restore_single_file(
     .map_err(|e| format!("restore_single_file task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetFolderInfo {
+    pub relative_dir: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub is_junction: bool,
+}
+
+fn is_dir_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn copy_dir_all_verified(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("Failed to create dir {}: {e}", dst.display()))?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("Failed to read dir {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            let (f, b) = copy_dir_all_verified(&src_path, &dst_path)?;
+            files += f;
+            bytes = bytes.saturating_add(b);
+        } else {
+            let expected = meta.len();
+            let copied = std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("Failed to copy {}: {e}", src_path.display()))?;
+            if copied != expected {
+                return Err(format!(
+                    "Size mismatch copying {}: expected {expected}, got {copied}",
+                    src_path.display()
+                ));
+            }
+            files += 1;
+            bytes = bytes.saturating_add(copied);
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn count_dir_files_and_bytes(dir: &Path) -> Result<(usize, u64), String> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            let (f, b) = count_dir_files_and_bytes(&path)?;
+            files += f;
+            bytes = bytes.saturating_add(b);
+        } else {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    Ok((files, bytes))
+}
+
+#[tauri::command]
+async fn list_asset_folders(
+    project_root: String,
+    config: Option<ScanConfig>,
+) -> Result<Vec<AssetFolderInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        let root_path = PathBuf::from(&project_root);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        let cfg = config.unwrap_or_default();
+        let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
+        let mut map: HashMap<String, (usize, u64)> = HashMap::new();
+        for asset in assets {
+            let Some(parent) = asset.relative_path.parent() else {
+                continue;
+            };
+            let rel_str = parent.to_string_lossy().trim_matches(['\\', '/']).to_string();
+            if rel_str.is_empty() {
+                continue;
+            }
+            let entry = map.entry(rel_str).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(asset.size_bytes);
+        }
+        let mut out: Vec<AssetFolderInfo> = map
+            .into_iter()
+            .map(|(relative_dir, (file_count, total_bytes))| {
+                let full_dir = root_path.join(&relative_dir);
+                let is_junction = is_dir_reparse_point(&full_dir);
+                AssetFolderInfo {
+                    relative_dir,
+                    file_count,
+                    total_bytes,
+                    is_junction,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| a.relative_dir.cmp(&b.relative_dir))
+        });
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("list_asset_folders task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn boost_folder_junction(
+    state: State<'_, AppState>,
+    project_root: String,
+    relative_dir: String,
+    ssd_cache_root: String,
+    quota_bytes: Option<u64>,
+) -> Result<u64, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "boost")?;
+    tokio::task::spawn_blocking(move || {
+        let _guard = op_guard;
+        let root_path = PathBuf::from(&project_root);
+        let cache_base = PathBuf::from(&ssd_cache_root);
+        let rel_path = PathBuf::from(&relative_dir);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
+        if rel_path.as_os_str().is_empty()
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))
+            })
+        {
+            return Err("Invalid relative directory path".to_string());
+        }
+        let src_dir = root_path.join(&rel_path);
+        validate_safe_path(&src_dir).map_err(|e| e.to_string())?;
+        if is_blacklisted(&src_dir, &ScanConfig::default()) {
+            return Err("Directory is blacklisted for safety".to_string());
+        }
+        if is_dir_reparse_point(&src_dir) {
+            return Err("Directory is already a junction/reparse point".to_string());
+        }
+        if !src_dir.is_dir() {
+            return Err(format!("Source directory does not exist: {}", src_dir.display()));
+        }
+
+        let (src_files, src_bytes) = count_dir_files_and_bytes(&src_dir)?;
+        let ssd_avail = available_disk_bytes_for_path(&cache_base);
+        if ssd_avail < MIN_SSD_FREE_SPACE_BYTES.saturating_add(src_bytes) {
+            return Err("Stopped by 15 GB minimum Windows free-space guardrail on SSD".to_string());
+        }
+        let journal = JournalDb::open(&journal_path()).map_err(|e| e.to_string())?;
+        let current_used = journal.total_boosted_bytes().unwrap_or(0);
+        let quota_limit = quota_bytes.unwrap_or(50 * 1024 * 1024 * 1024);
+        if src_bytes > quota_limit.saturating_sub(current_used) {
+            return Err("Directory exceeds remaining SSD cache quota".to_string());
+        }
+
+        let dst_dir = per_game_cache_root(&cache_base, &root_path)
+            .join("__junctions")
+            .join(&rel_path);
+        validate_safe_path(&dst_dir).map_err(|e| e.to_string())?;
+        if dst_dir.exists() {
+            return Err(format!("Target cache directory already exists: {}", dst_dir.display()));
+        }
+
+        let (copied_files, copied_bytes) = copy_dir_all_verified(&src_dir, &dst_dir)?;
+        if copied_files != src_files || copied_bytes != src_bytes {
+            let _ = std::fs::remove_dir_all(&dst_dir);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let mut cur_parent = dst_dir.parent();
+        while let Some(p) = cur_parent {
+            if std::fs::remove_dir(p).is_err() || p == game_cache_root {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+            return Err("Copied directory verification failed (count/size mismatch)".to_string());
+        }
+
+        let bak_dir = src_dir.with_file_name(format!(
+            "{}.tier_bak",
+            src_dir.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if let Err(e) = std::fs::rename(&src_dir, &bak_dir) {
+            let _ = std::fs::remove_dir_all(&dst_dir);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let mut cur_parent = dst_dir.parent();
+        while let Some(p) = cur_parent {
+            if std::fs::remove_dir(p).is_err() || p == game_cache_root {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+            return Err(format!("Failed to rename original directory (is game open?): {e}"));
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &src_dir.to_string_lossy(),
+                    &dst_dir.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .status();
+            match status {
+                Ok(st) if st.success() => {
+                    if std::fs::read_dir(&src_dir).is_err() {
+                        let _ = std::fs::remove_dir(&src_dir);
+                        let _ = std::fs::rename(&bak_dir, &src_dir);
+                        let _ = std::fs::remove_dir_all(&dst_dir);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let mut cur_parent = dst_dir.parent();
+        while let Some(p) = cur_parent {
+            if std::fs::remove_dir(p).is_err() || p == game_cache_root {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+                        return Err("Created junction is not readable; rolled back safely".to_string());
+                    }
+                    let _ = std::fs::remove_dir_all(&bak_dir);
+                }
+                _ => {
+                    let _ = std::fs::rename(&bak_dir, &src_dir);
+                    let _ = std::fs::remove_dir_all(&dst_dir);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let mut cur_parent = dst_dir.parent();
+        while let Some(p) = cur_parent {
+            if std::fs::remove_dir(p).is_err() || p == game_cache_root {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+                    return Err("mklink /J failed; rolled back original directory safely".to_string());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::rename(&bak_dir, &src_dir);
+            let _ = std::fs::remove_dir_all(&dst_dir);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let mut cur_parent = dst_dir.parent();
+        while let Some(p) = cur_parent {
+            if std::fs::remove_dir(p).is_err() || p == game_cache_root {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+            return Err("Directory Junction is only supported on Windows".to_string());
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "boost_folder_junction '{}' -> '{}' ({} files, {} bytes)",
+                src_dir.display(),
+                dst_dir.display(),
+                copied_files,
+                copied_bytes
+            ),
+        );
+        Ok(copied_bytes)
+    })
+    .await
+    .map_err(|e| format!("boost_folder_junction task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_folder_junction(
+    state: State<'_, AppState>,
+    project_root: String,
+    relative_dir: String,
+    ssd_cache_root: String,
+) -> Result<u64, String> {
+    let op_guard = ProjectOpGuard::try_acquire(&state.active_project_ops, &project_root, "restore")?;
+    tokio::task::spawn_blocking(move || {
+        let _guard = op_guard;
+        let root_path = PathBuf::from(&project_root);
+        let cache_base = PathBuf::from(&ssd_cache_root);
+        let rel_path = PathBuf::from(&relative_dir);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
+        if rel_path.as_os_str().is_empty()
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))
+            })
+        {
+            return Err("Invalid relative directory path".to_string());
+        }
+
+        let src_dir = root_path.join(&rel_path);
+        let dst_dir = per_game_cache_root(&cache_base, &root_path)
+            .join("__junctions")
+            .join(&rel_path);
+        validate_safe_path(&src_dir).map_err(|e| e.to_string())?;
+        validate_safe_path(&dst_dir).map_err(|e| e.to_string())?;
+
+        if !is_dir_reparse_point(&src_dir) {
+            return Err("Directory is not a junction/reparse point".to_string());
+        }
+        if !dst_dir.is_dir() {
+            return Err(format!("Cached SSD directory not found: {}", dst_dir.display()));
+        }
+
+        let (ssd_files, ssd_bytes) = count_dir_files_and_bytes(&dst_dir)?;
+        let restore_tmp = src_dir.with_file_name(format!(
+            "{}.tier_restore",
+            src_dir.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if restore_tmp.exists() {
+            let _ = std::fs::remove_dir_all(&restore_tmp);
+        }
+        let (copied_files, copied_bytes) = copy_dir_all_verified(&dst_dir, &restore_tmp)?;
+        if copied_files != ssd_files || copied_bytes != ssd_bytes {
+            let _ = std::fs::remove_dir_all(&restore_tmp);
+            return Err("Restore copy verification failed (count/size mismatch)".to_string());
+        }
+
+        std::fs::remove_dir(&src_dir)
+            .map_err(|e| format!("Failed to remove junction point: {e}"))?;
+        if let Err(e) = std::fs::rename(&restore_tmp, &src_dir) {
+            return Err(format!(
+                "Junction removed but rename failed (data safe at {}): {e}",
+                restore_tmp.display()
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let game_cache_root = per_game_cache_root(&cache_base, &root_path);
+        let mut cur_parent = dst_dir.parent();
+        while let Some(p) = cur_parent {
+            if std::fs::remove_dir(p).is_err() || p == game_cache_root {
+                break;
+            }
+            cur_parent = p.parent();
+        }
+
+        append_log(
+            "INFO",
+            &format!(
+                "restore_folder_junction '{}' <- '{}' ({} files, {} bytes)",
+                src_dir.display(),
+                dst_dir.display(),
+                copied_files,
+                copied_bytes
+            ),
+        );
+        Ok(copied_bytes)
+    })
+    .await
+    .map_err(|e| format!("restore_folder_junction task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn open_folder(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
@@ -2254,6 +2626,7 @@ fn spawn_in_app_watcher(
         let mut active_projects: HashSet<String> = HashSet::new();
         let mut pending_auto_boost: HashMap<String, WatcherProjectInfo> = HashMap::new();
         let mut checked_non_game_exes: HashSet<String> = HashSet::new();
+        let mut last_touch_at: HashMap<String, u64> = HashMap::new();
 
         loop {
             std::thread::sleep(Duration::from_secs(3));
@@ -2290,6 +2663,9 @@ fn spawn_in_app_watcher(
                     }
 
                     if !matched_existing && !checked_non_game_exes.contains(&exe_lower) {
+                        if checked_non_game_exes.len() > 2000 {
+                            checked_non_game_exes.clear();
+                        }
                         checked_non_game_exes.insert(exe_lower.clone());
                         if let Some((game_name, root_dir)) =
                             detect_game_root_from_exe(exe_path, &cfg_snapshot.ssd_cache_dir)
@@ -2356,7 +2732,6 @@ fn spawn_in_app_watcher(
             }
 
             let now = now_epoch_secs();
-            any_game_running.store(!running_now.is_empty(), Ordering::Relaxed);
 
             for (info, asset_count) in newly_detected {
                 append_log(
@@ -2392,6 +2767,7 @@ fn spawn_in_app_watcher(
             }
 
             // Newly started or active games
+            any_game_running.store(!running_now.is_empty(), Ordering::Relaxed);
             for proj in &cfg_snapshot.projects {
                 if running_now.contains(&proj.id) {
                     if !active_projects.contains(&proj.id) {
@@ -2411,8 +2787,15 @@ fn spawn_in_app_watcher(
                             pending_auto_boost.insert(proj.id.clone(), proj.clone());
                         }
                     }
-                    if let Ok(db) = JournalDb::open(&journal_path()) {
-                        let _ = db.touch_last_accessed(Path::new(&proj.root_path), now);
+                    let should_touch = last_touch_at
+                        .get(&proj.id)
+                        .map(|prev| now.saturating_sub(*prev) >= 60)
+                        .unwrap_or(true);
+                    if should_touch {
+                        if let Ok(db) = JournalDb::open(&journal_path()) {
+                            let _ = db.touch_last_accessed(Path::new(&proj.root_path), now);
+                            last_touch_at.insert(proj.id.clone(), now);
+                        }
                     }
                 }
             }
@@ -2874,6 +3257,9 @@ pub fn run() {
             open_developer_settings,
             discover_installed_games,
             scan_folder,
+            list_asset_folders,
+            boost_folder_junction,
+            restore_folder_junction,
             boost_single_file,
             restore_single_file,
             open_folder,
