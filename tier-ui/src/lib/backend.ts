@@ -838,6 +838,13 @@ export const backend = {
     }
   },
 
+  async optimizeHddDrive(mountPoint: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('optimize_hdd_drive', { driveLetter: mountPoint });
+    }
+    return `Optimized drive ${mountPoint} (preview)`;
+  },
+
   async cancelProjectOperation(projectRoot: string): Promise<void> {
     if (isTauriRuntime()) {
       await invoke('cancel_project_operation', { projectRoot });

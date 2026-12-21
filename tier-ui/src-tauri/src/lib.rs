@@ -2230,6 +2230,93 @@ fn save_ui_state(filename: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("failed to save ui state: {e}"))
 }
 
+#[cfg(windows)]
+fn open_file_sequential(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
+        .or_else(|_| {
+            std::fs::read_link(path).and_then(|target| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+                    .open(target)
+            })
+        })
+}
+
+#[cfg(not(windows))]
+fn open_file_sequential(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path).or_else(|_| std::fs::read_link(path).and_then(std::fs::File::open))
+}
+
+fn prewarm_priority_score(asset: &ScannedAsset, now_secs: u64) -> (u8, u64) {
+    let rel_lower = asset.relative_path.to_string_lossy().to_ascii_lowercase();
+    let is_startup_core = rel_lower.contains("pakchunk0")
+        || rel_lower.contains("global")
+        || rel_lower.contains("startup")
+        || rel_lower.contains("shader")
+        || rel_lower.contains("persistent")
+        || rel_lower.contains("boot")
+        || rel_lower.contains("common");
+    if is_startup_core {
+        return (2, asset.size_bytes);
+    }
+    let recently_accessed = std::fs::metadata(&asset.path)
+        .ok()
+        .and_then(|m| m.accessed().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| now_secs.saturating_sub(d.as_secs()) <= 7 * 86_400)
+        .unwrap_or(false);
+    if recently_accessed {
+        return (1, asset.size_bytes);
+    }
+    (0, asset.size_bytes)
+}
+
+#[tauri::command]
+async fn optimize_hdd_drive(drive_letter: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let letter = drive_letter
+            .trim()
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase())
+            .ok_or_else(|| "Invalid drive letter".to_string())?;
+        let target = format!("{letter}:");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let output = Command::new("defrag.exe")
+                .args([&target, "/O"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .map_err(|e| format!("Failed to run defrag.exe: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                return Err(format!(
+                    "defrag.exe {target} /O failed (requires Administrator privileges): {detail}"
+                ));
+            }
+            append_log("INFO", &format!("optimize_hdd_drive '{target}' completed"));
+            Ok(format!("Optimized drive {target} successfully"))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            Err("HDD optimization is only supported on Windows".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("optimize_hdd_drive task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn prewarm_project_to_ram(
     state: State<'_, AppState>,
@@ -2261,7 +2348,11 @@ async fn prewarm_project_to_ram(
             ));
         }
 
-        let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
+        let mut assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
+        let now_secs = now_epoch_secs();
+        assets.sort_by(|a, b| {
+            prewarm_priority_score(b, now_secs).cmp(&prewarm_priority_score(a, now_secs))
+        });
         let mut files_warmed = 0usize;
         let mut bytes_warmed = 0u64;
         let mut skipped_due_to_ram_limit = false;
@@ -2272,9 +2363,7 @@ async fn prewarm_project_to_ram(
                 skipped_due_to_ram_limit = true;
                 break;
             }
-            let open_res = std::fs::File::open(&asset.path)
-                .or_else(|_| std::fs::read_link(&asset.path).and_then(std::fs::File::open));
-            if let Ok(mut f) = open_res {
+            if let Ok(mut f) = open_file_sequential(&asset.path) {
                 let mut warmed_this_file = false;
                 while bytes_warmed < budget {
                     let remaining = (budget - bytes_warmed) as usize;
@@ -2978,9 +3067,31 @@ fn spawn_in_app_watcher(
     });
 }
 
+#[cfg(windows)]
+fn trim_process_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            hprocess: *mut std::ffi::c_void,
+            dwminimumworkingsetsize: usize,
+            dwmaximumworkingsetsize: usize,
+        ) -> i32;
+    }
+    // SAFETY: Passing (usize::MAX, usize::MAX) to SetProcessWorkingSetSize is the documented
+    // Win32 call to trim unused pages from the current process's working set.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_process_working_set() {}
+
 #[tauri::command]
 fn minimize_to_tray(window: tauri::Window) {
     let _ = window.hide();
+    trim_process_working_set();
+    append_log("INFO", "Minimized to tray and trimmed working set RAM");
 }
 
 fn sync_and_unmount_ramdisk_before_quit(app: &tauri::AppHandle) {
@@ -3267,6 +3378,7 @@ pub fn run() {
             boost_project,
             restore_project,
             compress_project,
+            optimize_hdd_drive,
             prewarm_project_to_ram,
             get_shader_cache_health,
             validate_cache_integrity,

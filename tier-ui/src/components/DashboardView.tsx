@@ -90,6 +90,8 @@ export function DashboardView({
   busyProjectId,
 }: DashboardViewProps) {
   const [rescanningDrives, setRescanningDrives] = useState(false);
+  const [optimizingDrive, setOptimizingDrive] = useState<string | null>(null);
+  const [optimizeMsg, setOptimizeMsg] = useState<string | null>(null);
   const [initialBench] = useState(() => loadBenchmarkCache());
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagnosis, setDiagnosis] = useState<DiagnosticExplanation | null>(null);
@@ -452,12 +454,57 @@ export function DashboardView({
 
                 <div className="mt-2 flex items-center justify-between font-mono text-xs tabular-nums text-[var(--text-muted)]">
                   <span>{formatBytes(d.available_bytes)} free</span>
-                  <span>{projCount} project(s)</span>
+                  <div className="flex items-center gap-2">
+                    <span>{projCount} project(s)</span>
+                    {!isCacheDrive && d.kind !== 'SSD' && (
+                      <button
+                        type="button"
+                        disabled={optimizingDrive !== null}
+                        title={
+                          settings.language === 'th'
+                            ? 'จัดเรียงไฟล์บน HDD (defrag /O) ลดการแตกกระจาย — กดเฉพาะหลังลงเกมหรืออัปแพตช์ใหญ่'
+                            : 'Optimize/defragment HDD (defrag /O) — run occasionally after installing or patching large games'
+                        }
+                        onClick={async () => {
+                          setOptimizingDrive(d.mount_point);
+                          setOptimizeMsg(null);
+                          try {
+                            const msg = await backend.optimizeHddDrive(d.mount_point);
+                            setOptimizeMsg(msg);
+                            onAppendActivity({
+                              action: 'benchmark',
+                              title: `Optimize HDD · ${d.mount_point}`,
+                              detail: msg,
+                            });
+                          } catch (err) {
+                            setOptimizeMsg(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setOptimizingDrive(null);
+                          }
+                        }}
+                        className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2 font-sans text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        {optimizingDrive === d.mount_point ? (
+                          <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.5} />
+                        ) : null}
+                        {optimizingDrive === d.mount_point
+                          ? settings.language === 'th'
+                            ? 'กำลังจัดเรียง...'
+                            : 'Optimizing...'
+                          : settings.language === 'th'
+                            ? 'จัดเรียง HDD'
+                            : 'Optimize HDD'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
           })}
         </div>
+        {optimizeMsg && (
+          <p className="mt-3 font-mono text-xs text-[var(--text-secondary)]">{optimizeMsg}</p>
+        )}
       </div>
 
       {/* Before vs After + Storage Impact + RAM Pre-warm */}
