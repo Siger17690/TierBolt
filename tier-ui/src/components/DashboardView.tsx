@@ -279,17 +279,27 @@ export function DashboardView({
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-sm font-medium text-[var(--text-primary)]">
                   {stats.symlink_privilege_ok
-                    ? 'Symlink privilege ready and crash recovery clean'
-                    : 'Symlink privilege required (ERROR_PRIVILEGE_NOT_HELD)'}
+                    ? settings.language === 'th'
+                      ? 'สิทธิ์ Symlink พร้อมใช้งาน และระบบกู้คืนข้อมูลสะอาด'
+                      : 'Symlink privilege ready and crash recovery clean'
+                    : settings.language === 'th'
+                      ? 'ต้องเปิดสิทธิ์ Symlink (ERROR_PRIVILEGE_NOT_HELD)'
+                      : 'Symlink privilege required (ERROR_PRIVILEGE_NOT_HELD)'}
                 </h2>
                 <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
-                  WAL journal: {recovery.incomplete_found} incomplete
+                  {settings.language === 'th'
+                    ? `WAL journal: ค้าง ${recovery.incomplete_found} รายการ`
+                    : `WAL journal: ${recovery.incomplete_found} incomplete`}
                 </span>
               </div>
               <p className="mt-1 text-xs text-[var(--text-secondary)]">
                 {stats.symlink_privilege_ok
-                  ? 'NTFS CreateSymbolicLinkW is active with 0 pending rollbacks in SQLite WAL'
-                  : 'Enable Windows Developer Mode (ms-settings:developers) or run tier_service.exe as Local System'}
+                  ? settings.language === 'th'
+                    ? 'NTFS CreateSymbolicLinkW ทำงานปกติ ไม่มีรายการที่ค้างใน SQLite WAL'
+                    : 'NTFS CreateSymbolicLinkW is active with 0 pending rollbacks in SQLite WAL'
+                  : settings.language === 'th'
+                    ? 'กรุณาเปิด Windows Developer Mode (ms-settings:developers) หรือรัน tier_service.exe ด้วยสิทธิ์ Local System'
+                    : 'Enable Windows Developer Mode (ms-settings:developers) or run tier_service.exe as Local System'}
               </p>
             </div>
           </div>
@@ -518,13 +528,23 @@ export function DashboardView({
                   {t(settings.language, 'dash.beforeAfterTitle')}
                 </h2>
                 <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                  {isMeasuredBench ? 'Measured on your hardware' : 'Estimated'}
+                  {isMeasuredBench
+                    ? settings.language === 'th'
+                      ? 'วัดจากฮาร์ดแวร์จริง'
+                      : 'Measured on your hardware'
+                    : settings.language === 'th'
+                      ? 'ค่าประมาณ'
+                      : 'Estimated'}
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                 {isMeasuredBench
-                  ? 'Measured with 64 MB sequential drive benchmark (bypassing RAM cache)'
-                  : 'Estimated HDD vs NVMe SSD throughput (run benchmark for real hardware data)'}
+                  ? settings.language === 'th'
+                    ? 'วัดจากการอ่านไฟล์ต่อเนื่อง 64 MB (ข้าม RAM cache)'
+                    : 'Measured with 64 MB sequential drive benchmark (bypassing RAM cache)'
+                  : settings.language === 'th'
+                    ? 'เปรียบเทียบความเร็ว HDD กับ NVMe SSD โดยประมาณ (กดทดสอบเพื่อวัดจากฮาร์ดแวร์จริง)'
+                    : 'Estimated HDD vs NVMe SSD throughput (run benchmark for real hardware data)'}
               </p>
             </div>
             <button
@@ -582,8 +602,14 @@ export function DashboardView({
             <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[var(--text-secondary)]">
-                  Estimated asset read time ({formatBytes(loadSampleBytes)}
-                  {totalBoostedBytes > 0 ? ' cached' : ' sample'})
+                  {settings.language === 'th' ? 'เวลาอ่านไฟล์โดยประมาณ' : 'Estimated asset read time'} ({formatBytes(loadSampleBytes)}
+                  {totalBoostedBytes > 0
+                    ? settings.language === 'th'
+                      ? ' บนแคช'
+                      : ' cached'
+                    : settings.language === 'th'
+                      ? ' ตัวอย่าง'
+                      : ' sample'})
                 </span>
                 <span className="font-mono font-medium text-[var(--accent-amber-text)]">
                   {hddLoadSecs.toFixed(1)}s → {ssdLoadSecs.toFixed(1)}s ({loadReductionPct.toFixed(0)}% faster)
@@ -611,19 +637,25 @@ export function DashboardView({
 
           <div className="mt-4 grid grid-cols-3 gap-3">
             <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-xs text-[var(--text-muted)]">HDD before</div>
+              <div className="text-xs text-[var(--text-muted)]">
+                {settings.language === 'th' ? 'HDD ก่อนย้าย' : 'HDD before'}
+              </div>
               <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
                 {formatBytes(totalProjectBytes)}
               </div>
             </div>
             <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-xs text-[var(--text-muted)]">HDD after</div>
+              <div className="text-xs text-[var(--text-muted)]">
+                {settings.language === 'th' ? 'HDD หลังย้าย' : 'HDD after'}
+              </div>
               <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
                 {formatBytes(hddAfterBytes)}
               </div>
             </div>
             <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-xs text-[var(--text-muted)]">Offloaded / saved</div>
+              <div className="text-xs text-[var(--text-muted)]">
+                {settings.language === 'th' ? 'ลดลง / ประหยัดได้' : 'Offloaded / saved'}
+              </div>
               <div className="mt-1 font-mono text-sm font-medium tabular-nums text-emerald-500">
                 {formatBytes(spaceFreedOnHdd)}
               </div>
@@ -632,15 +664,20 @@ export function DashboardView({
 
           <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
             <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
-              <span className="text-[var(--text-muted)]">Copied to SSD Cache: </span>
+              <span className="text-[var(--text-muted)]">
+                {settings.language === 'th' ? 'คัดลอกขึ้น SSD Cache: ' : 'Copied to SSD Cache: '}
+              </span>
               <span className="font-mono font-medium text-[var(--text-primary)]">
-                {boostedProjectCount} game(s) · {formatBytes(totalBoostedBytes)}
+                {boostedProjectCount} {settings.language === 'th' ? 'เกม' : 'game(s)'} · {formatBytes(totalBoostedBytes)}
               </span>
             </div>
             <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2">
-              <span className="text-[var(--text-muted)]">Compressed on HDD: </span>
+              <span className="text-[var(--text-muted)]">
+                {settings.language === 'th' ? 'บีบอัดบน HDD: ' : 'Compressed on HDD: '}
+              </span>
               <span className="font-mono font-medium text-[var(--text-primary)]">
-                {compressedProjectCount} game(s) · ~{formatBytes(totalCompressedSaved)} saved
+                {compressedProjectCount} {settings.language === 'th' ? 'เกม' : 'game(s)'} · ~{formatBytes(totalCompressedSaved)}{' '}
+                {settings.language === 'th' ? 'ประหยัดได้' : 'saved'}
               </span>
             </div>
           </div>
@@ -656,7 +693,9 @@ export function DashboardView({
               <div className="h-full bg-amber-500" style={{ width: `${ssdPct}%` }} />
             </div>
             <p className="mt-2 text-xs text-[var(--text-muted)]">
-              Reads do not wear SSD cells — avoid frequent Boost/Restore cycles on the same game to preserve TBW
+              {settings.language === 'th'
+                ? 'การอ่านไฟล์ไม่ทำให้เซลล์ SSD สึกหรอ — หลีกเลี่ยงการย้ายไป-กลับบ่อย ๆ บนเกมเดิมเพื่อถนอมอายุ TBW'
+                : 'Reads do not wear SSD cells — avoid frequent Boost/Restore cycles on the same game to preserve TBW'}
             </p>
           </div>
         </div>
@@ -915,7 +954,9 @@ export function DashboardView({
 
         {activityLog.length === 0 ? (
           <div className="mt-4 rounded-lg border border-dashed border-[var(--border-hairline)] p-5 text-center text-xs text-[var(--text-muted)]">
-            No actions recorded yet. Run Copy to SSD Cache, Compress, or Quick drive benchmark to see activity here.
+            {settings.language === 'th'
+              ? 'ยังไม่มีบันทึกการทำงาน ลองคัดลอกขึ้น SSD Cache, บีบอัด หรือทดสอบความเร็วไดรฟ์เพื่อดูประวัติที่นี่'
+              : 'No actions recorded yet. Run Copy to SSD Cache, Compress, or Quick drive benchmark to see activity here.'}
           </div>
         ) : (
           <>

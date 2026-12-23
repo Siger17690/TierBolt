@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { RefreshCw, Power, PowerOff, ShieldCheck, AlertOctagon, FolderCheck } from 'lucide-react';
 import { formatRelativeTime, type RamDiskStatus } from '../lib/backend';
+import { t, type Language } from '../lib/i18n';
 
 interface RamDiskViewProps {
   status: RamDiskStatus;
+  language?: Language;
   onMount: (mountPoint: string, sizeMb: number, targetShaderDir: string, backupDir: string) => Promise<void>;
   onSync: (mountPoint: string, backupDir: string) => Promise<void>;
   onUnmount: (mountPoint: string, backupDir: string) => Promise<void>;
@@ -32,7 +34,8 @@ const SHADER_CACHE_ALLOWLIST = [
   },
 ];
 
-export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewProps) {
+export function RamDiskView({ status, language = 'th', onMount, onSync, onUnmount }: RamDiskViewProps) {
+  const isTh = language === 'th';
   const [mountPoint, setMountPoint] = useState(status.mount_point ?? 'R:\\ShaderCache');
   const [selectedShaderDir, setSelectedShaderDir] = useState(SHADER_CACHE_ALLOWLIST[0].path);
   const [backupDir, setBackupDir] = useState('C:\\SmartTierCache\\ShaderBackup');
@@ -74,9 +77,9 @@ export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewP
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-medium text-[var(--text-primary)]">Shader cache RAMDisk</h1>
+        <h1 className="text-xl font-medium text-[var(--text-primary)]">{t(language, 'ram.title')}</h1>
         <p className="mt-1 text-sm text-[var(--text-secondary)]">
-          Mount a volatile ImDisk RAM volume for GPU shader caches with persistence sync on exit
+          {t(language, 'ram.subtitle')}
         </p>
       </div>
 
@@ -84,14 +87,22 @@ export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewP
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[var(--text-secondary)]">System RAM safety guardrail</span>
+            <span className="text-xs font-medium text-[var(--text-secondary)]">
+              {isTh ? 'ขีดจำกัดความปลอดภัยของ RAM' : 'System RAM safety guardrail'}
+            </span>
             <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-secondary)]">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
                   status.eligible ? 'bg-emerald-500' : 'bg-rose-500'
                 }`}
               />
-              {status.eligible ? 'Eligible (>= 16 GB)' : 'Blocked (< 16 GB)'}
+              {status.eligible
+                ? isTh
+                  ? 'พร้อมใช้งาน (>= 16 GB)'
+                  : 'Eligible (>= 16 GB)'
+                : isTh
+                  ? 'ถูกจำกัด (< 16 GB)'
+                  : 'Blocked (< 16 GB)'}
             </span>
           </div>
 
@@ -126,37 +137,49 @@ export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewP
 
           <div className="mt-4 flex items-center gap-2 text-xs text-[var(--text-muted)]">
             <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" strokeWidth={1.5} />
-            <span>Minimum 16 GB RAM required and strictly capped at 15% physical RAM</span>
+            <span>
+              {isTh
+                ? 'ต้องมี RAM อย่างน้อย 16 GB และจำกัดไม่เกิน 15% ของ RAM จริง'
+                : 'Minimum 16 GB RAM required and strictly capped at 15% physical RAM'}
+            </span>
           </div>
         </div>
 
         {/* Live Mount Status */}
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[var(--text-secondary)]">Volume status</span>
+            <span className="text-xs font-medium text-[var(--text-secondary)]">
+              {isTh ? 'สถานะไดรฟ์ RAMDisk' : 'Volume status'}
+            </span>
             <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-primary)]">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
                   status.mounted ? 'bg-emerald-500' : 'bg-[var(--text-muted)]'
                 }`}
               />
-              {status.mounted ? 'Mounted' : 'Unmounted'}
+              {status.mounted
+                ? isTh
+                  ? 'เชื่อมต่อแล้ว'
+                  : 'Mounted'
+                : isTh
+                  ? 'ไม่ได้เชื่อมต่อ'
+                  : 'Unmounted'}
             </span>
           </div>
 
           <div className="mt-4 space-y-2.5 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-[var(--text-muted)]">Mount point</span>
+              <span className="text-[var(--text-muted)]">{isTh ? 'จุดเชื่อมต่อ (Mount point)' : 'Mount point'}</span>
               <span className="font-mono text-[var(--text-primary)]">{status.mount_point ?? '—'}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[var(--text-muted)]">Volume usage</span>
+              <span className="text-[var(--text-muted)]">{isTh ? 'การใช้งานพื้นที่' : 'Volume usage'}</span>
               <span className="font-mono tabular-nums text-[var(--text-primary)]">
                 {status.mounted ? `${status.used_mb} MB / ${status.size_mb} MB` : '0 MB'}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[var(--text-muted)]">Last persistence sync</span>
+              <span className="text-[var(--text-muted)]">{isTh ? 'ซิงก์สำรองข้อมูลล่าสุด' : 'Last persistence sync'}</span>
               <span className="font-mono tabular-nums text-[var(--text-secondary)]">
                 {formatRelativeTime(status.last_synced_at)}
               </span>
@@ -171,7 +194,7 @@ export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewP
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-40"
               >
                 <Power className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Mount RAMDisk
+                {isTh ? 'เปิดใช้งาน RAMDisk' : 'Mount RAMDisk'}
               </button>
             ) : (
               <>
@@ -184,7 +207,7 @@ export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewP
                     className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`}
                     strokeWidth={1.5}
                   />
-                  Sync to SSD
+                  {isTh ? 'ซิงก์ลง SSD' : 'Sync to SSD'}
                 </button>
                 <button
                   onClick={handleUnmount}
@@ -192,7 +215,7 @@ export function RamDiskView({ status, onMount, onSync, onUnmount }: RamDiskViewP
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-medium text-rose-500 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
                 >
                   <PowerOff className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  Sync &amp; unmount
+                  {isTh ? 'ซิงก์และปิด RAMDisk' : 'Sync & unmount'}
                 </button>
               </>
             )}

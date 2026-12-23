@@ -835,6 +835,7 @@ export default function App() {
           {activeTab === 'ramdisk' && ramDisk && (
             <RamDiskView
               status={ramDisk}
+              language={settings.language}
               onMount={async (mountPoint, sizeMb, targetShaderDir, backupDir) => {
                 setErrorMessage(null);
                 try {
