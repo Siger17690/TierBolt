@@ -21,8 +21,9 @@ description: Core architectural, SSD TBW, privacy, benchmark, packaging, and UI 
    - Support both Portable (`portable.flag` / `TIERBOLT_PORTABLE=1` -> `<exe_dir>\data\journal.db`) and Installed (`%LOCALAPPDATA%\TierBolt\journal.db`) modes.
    - Keep Portable build outputs inside `target\portable\TierBolt-Portable` so `cargo clean` removes all build artifacts together.
 
-5. **UI Theme (Light / Dark / System) & Unslop Discipline**
+5. **UI Theme (Light / Dark / System), i18n & Unslop Discipline**
    - Always use semantic CSS variables (`var(--bg-surface)`, `var(--text-primary)`, `var(--border-hairline)`, `var(--btn-primary-bg)`) so Light, Dark, and System themes stay consistent. Never hardcode dark-only hex colors in UI components.
+   - Pass `language={settings.language}` to all views (`DashboardView`, `LibraryView`, `RamDiskView`, `SettingsView`) and translate all user-facing labels, banners, tooltips, and empty states so Thai mode has no stray English text.
 
 6. **Non-Blocking Tauri Commands & Windows Console Discipline**
    - Offload file scanning, disk probes, and PowerShell/WMI calls inside Tauri commands via `tokio::task::spawn_blocking` and never hold a `Mutex` across heavy I/O so the UI never freezes.
@@ -33,3 +34,8 @@ description: Core architectural, SSD TBW, privacy, benchmark, packaging, and UI 
    - Never delete original HDD files before SSD copy and integrity verification (BLAKE3 / size check) succeed, and never delete the SSD copy without a verified `.tier_bak` backup.
    - Perform Boost/Restore file swaps atomically (`MoveFileExW`) with state transitions logged in SQLite WAL (`journal.db`) beforehand so crashes recover automatically.
    - Restrict Named Pipe IPC with SDDL ACL (`SYSTEM` + `Current User` only), encrypt persisted `GEMINI_API_KEY` via Windows DPAPI (never log plaintext keys), and pass external/UI paths through `validate_safe_path`.
+
+8. **Single-Instance, System Tray & Release Discipline**
+   - Register `tauri-plugin-single-instance` first in `tauri::Builder::default()` so duplicate launches wake/focus the existing window (including from System Tray) rather than spawning duplicate watchers/tray icons; trim working set RAM when minimizing to tray.
+   - Keep `autoBoostOnExit` disabled by default (opt-in per game) and never auto-modify games already on SSD or protected by strict integrity checks.
+   - For releases, bump `Cargo.toml`, `tier-ui/package.json`, and `tier-ui/src-tauri/tauri.conf.json` together, and use single-quoted `--notes '...'` in Windows PowerShell 5.1 when running `gh release create`.

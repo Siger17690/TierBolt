@@ -202,6 +202,8 @@ fn clear_project_cancelled(cancel_ops: Option<&Arc<Mutex<HashSet<String>>>>, key
 pub struct PrewarmResult {
     pub files_warmed: usize,
     pub bytes_warmed: u64,
+    pub shader_files_warmed: usize,
+    pub shader_bytes_warmed: u64,
     pub available_ram_before_bytes: u64,
     pub ram_budget_bytes: u64,
     pub skipped_due_to_ram_limit: bool,
@@ -2253,28 +2255,185 @@ fn open_file_sequential(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path).or_else(|_| std::fs::read_link(path).and_then(std::fs::File::open))
 }
 
-fn prewarm_priority_score(asset: &ScannedAsset, now_secs: u64) -> (u8, u64) {
+fn metadata_last_touched_secs(m: &std::fs::Metadata) -> u64 {
+    let accessed = m
+        .accessed()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let modified = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    accessed.max(modified)
+}
+
+fn file_last_touched_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| metadata_last_touched_secs(&m))
+        .unwrap_or(0)
+}
+
+fn prewarm_priority_score(asset: &ScannedAsset, now_secs: u64) -> (u8, u64, u64) {
     let rel_lower = asset.relative_path.to_string_lossy().to_ascii_lowercase();
+    let last_touched = file_last_touched_secs(&asset.path);
+    let age_secs = now_secs.saturating_sub(last_touched);
+
     let is_startup_core = rel_lower.contains("pakchunk0")
         || rel_lower.contains("global")
         || rel_lower.contains("startup")
         || rel_lower.contains("shader")
+        || rel_lower.contains("pipeline")
         || rel_lower.contains("persistent")
         || rel_lower.contains("boot")
-        || rel_lower.contains("common");
+        || rel_lower.contains("common")
+        || rel_lower.contains("init");
     if is_startup_core {
-        return (2, asset.size_bytes);
+        return (3, last_touched, asset.size_bytes);
     }
-    let recently_accessed = std::fs::metadata(&asset.path)
-        .ok()
-        .and_then(|m| m.accessed().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| now_secs.saturating_sub(d.as_secs()) <= 7 * 86_400)
-        .unwrap_or(false);
-    if recently_accessed {
-        return (1, asset.size_bytes);
+    // Hot files touched within the last 24 hours.
+    if last_touched > 0 && age_secs <= 86_400 {
+        return (2, last_touched, asset.size_bytes);
     }
-    (0, asset.size_bytes)
+    let is_streaming_or_ui = rel_lower.contains("streaming")
+        || rel_lower.contains("texture")
+        || rel_lower.contains("world")
+        || rel_lower.contains("map")
+        || rel_lower.contains("level")
+        || rel_lower.contains("character")
+        || rel_lower.contains("ui");
+    if (last_touched > 0 && age_secs <= 7 * 86_400) || is_streaming_or_ui {
+        return (1, last_touched, asset.size_bytes);
+    }
+    (0, last_touched, asset.size_bytes)
+}
+
+fn collect_shader_files_recursive(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_file_bytes: u64,
+    out: &mut Vec<(u64, PathBuf)>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_shader_files_recursive(&p, depth + 1, max_depth, max_file_bytes, out);
+        } else if meta.is_file() && meta.len() > 0 && meta.len() <= max_file_bytes {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_game_shader = name.ends_with(".ushaderprecache")
+                || name.ends_with(".upipelinecache")
+                || name.ends_with(".dxil")
+                || ((name.contains("shader") || name.contains("pipeline"))
+                    && (name.ends_with(".cache")
+                        || name.ends_with(".bin")
+                        || name.ends_with(".toc")
+                        || name.ends_with(".pso")));
+            if is_game_shader {
+                let touched = metadata_last_touched_secs(&meta);
+                out.push((touched, p));
+            }
+        }
+    }
+}
+
+fn collect_recent_gpu_cache_files(
+    dir: &Path,
+    now_secs: u64,
+    max_age_secs: u64,
+    max_file_bytes: u64,
+    out: &mut Vec<(u64, PathBuf)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            let Ok(sub) = std::fs::read_dir(&p) else {
+                continue;
+            };
+            for s in sub.flatten() {
+                let sp = s.path();
+                if let Ok(smeta) = s.metadata() {
+                    if smeta.is_file() && smeta.len() > 0 && smeta.len() <= max_file_bytes {
+                        let modified = smeta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if modified > 0 && now_secs.saturating_sub(modified) <= max_age_secs {
+                            out.push((modified, sp));
+                        }
+                    }
+                }
+            }
+        } else if meta.is_file() && meta.len() > 0 && meta.len() <= max_file_bytes {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if modified > 0 && now_secs.saturating_sub(modified) <= max_age_secs {
+                out.push((modified, p));
+            }
+        }
+    }
+}
+
+fn collect_shader_cache_files(project_root: &Path, now_secs: u64) -> Vec<PathBuf> {
+    let mut game_shaders = Vec::new();
+    collect_shader_files_recursive(project_root, 0, 4, 512 * 1024 * 1024, &mut game_shaders);
+    game_shaders.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut gpu_shaders = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        for rel in [
+            "NVIDIA\\DXCache",
+            "NVIDIA\\GLCache",
+            "D3DSCache",
+            "AMD\\DxCache",
+        ] {
+            let dir = base.join(rel);
+            if dir.exists() {
+                collect_recent_gpu_cache_files(
+                    &dir,
+                    now_secs,
+                    7 * 86_400,
+                    256 * 1024 * 1024,
+                    &mut gpu_shaders,
+                );
+            }
+        }
+    }
+    gpu_shaders.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut result = Vec::with_capacity(game_shaders.len() + gpu_shaders.len());
+    result.extend(game_shaders.into_iter().map(|(_, p)| p));
+    result.extend(gpu_shaders.into_iter().map(|(_, p)| p));
+    result
 }
 
 #[tauri::command]
@@ -2350,14 +2509,46 @@ async fn prewarm_project_to_ram(
 
         let mut assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
         let now_secs = now_epoch_secs();
-        assets.sort_by(|a, b| {
-            prewarm_priority_score(b, now_secs).cmp(&prewarm_priority_score(a, now_secs))
-        });
+        assets.sort_by_cached_key(|a| std::cmp::Reverse(prewarm_priority_score(a, now_secs)));
         let mut files_warmed = 0usize;
         let mut bytes_warmed = 0u64;
+        let mut shader_files_warmed = 0usize;
+        let mut shader_bytes_warmed = 0u64;
         let mut skipped_due_to_ram_limit = false;
-        let mut buf = vec![0u8; 1024 * 1024];
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
 
+        // Phase 1: Warm game-local and recent GPU shader caches (capped at <= 1 GB or 25% of budget).
+        let shader_budget = (1024 * 1024 * 1024u64).min(budget / 4);
+        let shader_files = collect_shader_cache_files(&root_path, now_secs);
+        for shader_path in shader_files {
+            if shader_bytes_warmed >= shader_budget || bytes_warmed >= budget {
+                break;
+            }
+            if let Ok(mut f) = open_file_sequential(&shader_path) {
+                let mut warmed_this_file = false;
+                while shader_bytes_warmed < shader_budget && bytes_warmed < budget {
+                    let remaining = (shader_budget - shader_bytes_warmed)
+                        .min(budget - bytes_warmed) as usize;
+                    let to_read = buf.len().min(remaining);
+                    match f.read(&mut buf[..to_read]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let n64 = n as u64;
+                            shader_bytes_warmed = shader_bytes_warmed.saturating_add(n64);
+                            bytes_warmed = bytes_warmed.saturating_add(n64);
+                            warmed_this_file = true;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if warmed_this_file {
+                    shader_files_warmed += 1;
+                    files_warmed += 1;
+                }
+            }
+        }
+
+        // Phase 2: Warm prioritized game assets up to remaining RAM budget.
         for asset in assets {
             if bytes_warmed >= budget {
                 skipped_due_to_ram_limit = true;
@@ -2389,14 +2580,22 @@ async fn prewarm_project_to_ram(
         append_log(
             "INFO",
             &format!(
-                "prewarm_project_to_ram '{}': files={} bytes={} avail_ram={} budget={}",
-                project_root, files_warmed, bytes_warmed, avail_ram, budget
+                "prewarm_project_to_ram '{}': files={} bytes={} shader_files={} shader_bytes={} avail_ram={} budget={}",
+                project_root,
+                files_warmed,
+                bytes_warmed,
+                shader_files_warmed,
+                shader_bytes_warmed,
+                avail_ram,
+                budget
             ),
         );
 
         Ok(PrewarmResult {
             files_warmed,
             bytes_warmed,
+            shader_files_warmed,
+            shader_bytes_warmed,
             available_ram_before_bytes: avail_ram,
             ram_budget_bytes: budget,
             skipped_due_to_ram_limit,

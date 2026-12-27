@@ -155,6 +155,8 @@ export interface PostGameNotification {
 export interface PrewarmResult {
   files_warmed: number;
   bytes_warmed: number;
+  shader_files_warmed?: number;
+  shader_bytes_warmed?: number;
   available_ram_before_bytes: number;
   ram_budget_bytes: number;
   skipped_due_to_ram_limit: boolean;
@@ -1026,6 +1028,8 @@ export const backend = {
     return {
       files_warmed: target.asset_count,
       bytes_warmed: Math.min(target.total_size_bytes, 4 * GB),
+      shader_files_warmed: 0,
+      shader_bytes_warmed: 0,
       available_ram_before_bytes: 18 * GB,
       ram_budget_bytes: 8 * GB,
       skipped_due_to_ram_limit: false,

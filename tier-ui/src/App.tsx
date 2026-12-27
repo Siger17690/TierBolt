@@ -590,10 +590,17 @@ export default function App() {
         }
         return next;
       });
+      const shaderCount = res.shader_files_warmed ?? 0;
+      const shaderNote =
+        shaderCount > 0
+          ? settings.language === 'th'
+            ? ` (รวม Shader Cache ${shaderCount} ไฟล์ · ${formatBytes(res.shader_bytes_warmed ?? 0)})`
+            : ` (incl. ${shaderCount} shader cache files · ${formatBytes(res.shader_bytes_warmed ?? 0)})`
+          : '';
       handleAppendActivity({
         action: 'copy_ssd',
         title: `Pre-warm to RAM · ${proj?.name ?? 'Game'}`,
-        detail: `Warmed ${formatBytes(res.bytes_warmed)} (${res.files_warmed} files) · ${formatBytes(res.available_ram_before_bytes)} RAM free`,
+        detail: `Warmed ${formatBytes(res.bytes_warmed)} (${res.files_warmed} files)${shaderNote} · ${formatBytes(res.available_ram_before_bytes)} RAM free`,
       });
       return res;
     } catch (err) {
