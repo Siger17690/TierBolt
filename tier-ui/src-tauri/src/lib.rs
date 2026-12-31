@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
-use sysinfo::{DiskKind, Disks, MemoryRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use sysinfo::{
+    DiskKind, Disks, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
+};
 use tier_core::journal::JournalDb;
 use tier_core::models::{
     CacheValidationReport, CompressionAlgo, DashboardStats, IpcRequest, IpcResponse,
@@ -139,6 +141,34 @@ impl Default for SharedWatcherConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveSystemMonitor {
+    pub total_ram_bytes: u64,
+    pub used_ram_bytes: u64,
+    pub available_ram_bytes: u64,
+    pub standby_cache_bytes: u64,
+    pub disk_read_bytes_per_sec: u64,
+    pub disk_write_bytes_per_sec: u64,
+}
+
+pub struct MonitorState {
+    sys: System,
+    last_sample: Option<Instant>,
+    last_read_bytes: u64,
+    last_write_bytes: u64,
+}
+
+impl Default for MonitorState {
+    fn default() -> Self {
+        Self {
+            sys: System::new(),
+            last_sample: None,
+            last_read_bytes: 0,
+            last_write_bytes: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub watcher_config: Arc<Mutex<SharedWatcherConfig>>,
@@ -146,6 +176,7 @@ pub struct AppState {
     pub cancel_project_ops: Arc<Mutex<HashSet<String>>>,
     pub active_ramdisk_backup: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
     pub any_game_running: Arc<AtomicBool>,
+    pub monitor_state: Arc<Mutex<MonitorState>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -449,10 +480,16 @@ fn log_file_path() -> PathBuf {
 fn append_log(level: &str, message: &str) {
     let path = log_file_path();
     if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 2 * 1024 * 1024 {
-            let old_path = path.with_extension("log.old");
-            let _ = std::fs::remove_file(&old_path);
-            let _ = std::fs::rename(&path, &old_path);
+        if meta.len() > 512 * 1024 {
+            if let Ok(content) = std::fs::read(&path) {
+                let keep_from = content.len().saturating_sub(256 * 1024);
+                let start = content[keep_from..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|idx| keep_from + idx + 1)
+                    .unwrap_or(keep_from);
+                let _ = std::fs::write(&path, &content[start..]);
+            }
         }
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -2436,6 +2473,219 @@ fn collect_shader_cache_files(project_root: &Path, now_secs: u64) -> Vec<PathBuf
     result
 }
 
+#[cfg(windows)]
+fn query_system_cache_bytes() -> u64 {
+    #[repr(C)]
+    struct PerformanceInformation {
+        cb: u32,
+        commit_total: usize,
+        commit_limit: usize,
+        commit_peak: usize,
+        physical_total: usize,
+        physical_available: usize,
+        system_cache: usize,
+        kernel_total: usize,
+        kernel_paged: usize,
+        kernel_nonpaged: usize,
+        page_size: usize,
+        handle_count: u32,
+        process_count: u32,
+        thread_count: u32,
+    }
+    extern "system" {
+        fn K32GetPerformanceInfo(p: *mut PerformanceInformation, cb: u32) -> i32;
+    }
+    let mut pi: PerformanceInformation = unsafe { std::mem::zeroed() };
+    pi.cb = std::mem::size_of::<PerformanceInformation>() as u32;
+    let ok = unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) };
+    if ok != 0 {
+        (pi.system_cache as u64).saturating_mul(pi.page_size as u64)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn query_system_cache_bytes() -> u64 {
+    0
+}
+
+#[tauri::command]
+async fn get_live_system_monitor(state: State<'_, AppState>) -> Result<LiveSystemMonitor, String> {
+    let monitor = state.monitor_state.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = monitor
+            .lock()
+            .map_err(|_| "monitor state lock poisoned".to_string())?;
+        guard.sys.refresh_memory_specifics(MemoryRefreshKind::everything());
+        guard.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_disk_usage(),
+        );
+
+        let total_ram_bytes = guard.sys.total_memory();
+        let available_ram_bytes = guard.sys.available_memory();
+        let used_ram_bytes = total_ram_bytes.saturating_sub(available_ram_bytes);
+        let standby_cache_bytes = query_system_cache_bytes();
+
+        let mut total_read = 0u64;
+        let mut total_write = 0u64;
+        for proc in guard.sys.processes().values() {
+            let du = proc.disk_usage();
+            total_read = total_read.saturating_add(du.total_read_bytes);
+            total_write = total_write.saturating_add(du.total_written_bytes);
+        }
+
+        let now = Instant::now();
+        let (disk_read_bytes_per_sec, disk_write_bytes_per_sec) = match guard.last_sample {
+            Some(prev) => {
+                let dt = now.duration_since(prev).as_secs_f64().max(0.5);
+                let dr = total_read.saturating_sub(guard.last_read_bytes);
+                let dw = total_write.saturating_sub(guard.last_write_bytes);
+                ((dr as f64 / dt) as u64, (dw as f64 / dt) as u64)
+            }
+            None => (0, 0),
+        };
+        guard.last_sample = Some(now);
+        guard.last_read_bytes = total_read;
+        guard.last_write_bytes = total_write;
+
+        Ok(LiveSystemMonitor {
+            total_ram_bytes,
+            used_ram_bytes,
+            available_ram_bytes,
+            standby_cache_bytes,
+            disk_read_bytes_per_sec,
+            disk_write_bytes_per_sec,
+        })
+    })
+    .await
+    .map_err(|e| format!("monitor task failed: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClearStandbyResult {
+    pub standby_before_bytes: u64,
+    pub standby_after_bytes: u64,
+    pub freed_bytes: u64,
+}
+
+#[cfg(windows)]
+fn purge_standby_list_win() -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetSystemInformation(
+            system_information_class: i32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+    const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+    const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061u32 as i32;
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+
+        let priv_name: Vec<u16> = "SeProfileSingleProcessPrivilege"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut luid = LUID::default();
+        let lookup_res = LookupPrivilegeValueW(None, PCWSTR(priv_name.as_ptr()), &mut luid);
+        if let Err(e) = lookup_res {
+            let _ = CloseHandle(token);
+            return Err(format!("LookupPrivilegeValueW failed: {e}"));
+        }
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let adj_res = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let _ = CloseHandle(token);
+        if let Err(e) = adj_res {
+            return Err(format!("AdjustTokenPrivileges failed: {e}"));
+        }
+
+        let mut command: u32 = MEMORY_PURGE_STANDBY_LIST;
+        let status = NtSetSystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&mut command as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if status == STATUS_PRIVILEGE_NOT_HELD {
+            return Err(
+                "Administrator privileges required to purge Windows Standby List (run TierBolt as Administrator)."
+                    .to_string(),
+            );
+        }
+        if status != 0 {
+            return Err(format!(
+                "NtSetSystemInformation(MemoryPurgeStandbyList) failed with NTSTATUS 0x{:08X}",
+                status as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_standby_ram(state: State<'_, AppState>) -> Result<ClearStandbyResult, String> {
+    if state.any_game_running.load(Ordering::Relaxed) {
+        return Err(
+            "Cannot clear Standby RAM while a game is running. Close the game first to avoid stutter."
+                .to_string(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let standby_before_bytes = query_system_cache_bytes();
+        #[cfg(windows)]
+        {
+            purge_standby_list_win()?;
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("Clearing Standby RAM is only supported on Windows.".to_string());
+        }
+        let standby_after_bytes = query_system_cache_bytes();
+        let freed_bytes = standby_before_bytes.saturating_sub(standby_after_bytes);
+        append_log(
+            "INFO",
+            &format!(
+                "clear_standby_ram: before={} after={} freed={}",
+                standby_before_bytes, standby_after_bytes, freed_bytes
+            ),
+        );
+        Ok(ClearStandbyResult {
+            standby_before_bytes,
+            standby_after_bytes,
+            freed_bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("clear_standby_ram task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn optimize_hdd_drive(drive_letter: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
@@ -2917,7 +3167,12 @@ fn spawn_in_app_watcher(
         let mut last_touch_at: HashMap<String, u64> = HashMap::new();
 
         loop {
-            std::thread::sleep(Duration::from_secs(3));
+            let poll_secs = if any_game_running.load(Ordering::Relaxed) {
+                7
+            } else {
+                3
+            };
+            std::thread::sleep(Duration::from_secs(poll_secs));
 
             let mut cfg_snapshot = match watcher_config.lock() {
                 Ok(guard) => guard.clone(),
@@ -3268,18 +3523,33 @@ fn spawn_in_app_watcher(
 
 #[cfg(windows)]
 fn trim_process_working_set() {
-    extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn SetProcessWorkingSetSize(
-            hprocess: *mut std::ffi::c_void,
-            dwminimumworkingsetsize: usize,
-            dwmaximumworkingsetsize: usize,
-        ) -> i32;
-    }
-    // SAFETY: Passing (usize::MAX, usize::MAX) to SetProcessWorkingSetSize is the documented
-    // Win32 call to trim unused pages from the current process's working set.
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_INFORMATION,
+        PROCESS_SET_QUOTA,
+    };
+
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+
+    // Best-effort trim of child WebView2 processes to release memory while minimized to tray.
+    let self_pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    for (pid, proc_info) in sys.processes() {
+        if proc_info.parent() == Some(self_pid) {
+            unsafe {
+                if let Ok(handle) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
+                    false,
+                    pid.as_u32(),
+                ) {
+                    let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
     }
 }
 
@@ -3290,7 +3560,7 @@ fn trim_process_working_set() {}
 fn minimize_to_tray(window: tauri::Window) {
     let _ = window.hide();
     trim_process_working_set();
-    append_log("INFO", "Minimized to tray and trimmed working set RAM");
+    append_log("INFO", "Minimized to tray and trimmed working set RAM (self + WebView2)");
 }
 
 fn sync_and_unmount_ramdisk_before_quit(app: &tauri::AppHandle) {
@@ -3586,6 +3856,8 @@ pub fn run() {
             compress_project,
             optimize_hdd_drive,
             prewarm_project_to_ram,
+            get_live_system_monitor,
+            clear_standby_ram,
             get_shader_cache_health,
             validate_cache_integrity,
             sync_watcher_state,

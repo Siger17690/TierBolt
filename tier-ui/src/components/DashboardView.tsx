@@ -13,9 +13,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Flame,
+  Activity,
+  Pause,
+  Play,
 } from 'lucide-react';
 import type { PrewarmedGameEntry } from '../App';
-import { explainDiagnosticError, type DiagnosticExplanation } from '@tierbolt/tier-ai';
+import type { DiagnosticExplanation } from '@tierbolt/tier-ai';
+import { StorageTreemap } from './StorageTreemap';
 import {
   backend,
   formatBytes,
@@ -27,6 +31,7 @@ import {
   type CacheValidationReport,
   type DashboardStats,
   type DriveBenchmarkResult,
+  type LiveSystemMonitor,
   type ProjectItem,
   type RecoveryStatus,
   type ShaderCacheEntry,
@@ -102,6 +107,32 @@ export function DashboardView({
   const [checkingIntegrity, setCheckingIntegrity] = useState(false);
   const [projectsPage, setProjectsPage] = useState(1);
   const [activityPage, setActivityPage] = useState(1);
+  const [liveMonitor, setLiveMonitor] = useState<LiveSystemMonitor | null>(null);
+  const [monitorPaused, setMonitorPaused] = useState(false);
+  const [clearingStandby, setClearingStandby] = useState(false);
+  const [standbyMsg, setStandbyMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
+  useEffect(() => {
+    if (monitorPaused) return;
+    let cancelled = false;
+    const poll = () => {
+      if (document.visibilityState !== 'visible') return;
+      void backend
+        .getLiveSystemMonitor()
+        .then((m) => {
+          if (!cancelled) setLiveMonitor(m);
+        })
+        .catch(() => {
+          // ignore transient monitor errors
+        });
+    };
+    poll();
+    const id = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [monitorPaused]);
 
   const PAGE_SIZE = 5;
   const projectsTotalPages = Math.max(1, Math.ceil(projects.length / PAGE_SIZE));
@@ -193,12 +224,36 @@ export function DashboardView({
   const handleDiagnose = async () => {
     setDiagnosing(true);
     try {
+      if (stats.symlink_privilege_ok && recovery.incomplete_found === 0 && !recovery.sample_error_log) {
+        const isTh = settings.language === 'th';
+        setDiagnosis({
+          summaryTh: isTh
+            ? 'ระบบปกติสมบูรณ์ ไม่พบข้อผิดพลาดหรือรายการค้างใน WAL Journal'
+            : 'System is healthy — no errors or pending WAL transactions detected',
+          severity: 'low',
+          possibleCauseTh: isTh
+            ? 'สิทธิ์ NTFS Symlink พร้อมใช้งาน และฐานข้อมูล SQLite WAL สะอาดเรียบร้อย'
+            : 'NTFS Symlink privilege is active and SQLite WAL journal is clean.',
+          fixStepsTh: isTh
+            ? [
+                'ไม่จำเป็นต้องดำเนินการแก้ไขเพิ่มเติม',
+                'สามารถใช้งาน TierBolt หรือเริ่มเล่นเกมได้ตามปกติ',
+              ]
+            : [
+                'No action is required.',
+                'You can continue using TierBolt and launching games normally.',
+              ],
+          source: 'offline-fallback',
+        });
+        return;
+      }
       const category = !stats.symlink_privilege_ok ? 'SYMLINK_PRIVILEGE' : 'SQLITE_RECOVERY';
       const rawLog =
         recovery.sample_error_log ??
         (!stats.symlink_privilege_ok
           ? 'CreateSymbolicLinkW failed: ERROR_PRIVILEGE_NOT_HELD (1314) for C:\\Users\\***\\Game\\pakchunk0.pak'
           : 'SQLite WAL journal check completed: 0 incomplete transactions.');
+      const { explainDiagnosticError } = await import('@tierbolt/tier-ai');
       const result = await explainDiagnosticError(
         {
           category,
@@ -516,6 +571,153 @@ export function DashboardView({
           <p className="mt-3 font-mono text-xs text-[var(--text-secondary)]">{optimizeMsg}</p>
         )}
       </div>
+
+      {/* Live RAM & Disk Monitor */}
+      {(() => {
+        const isTh = settings.language === 'th';
+        const usedPct =
+          liveMonitor && liveMonitor.total_ram_bytes > 0
+            ? Math.min(100, (liveMonitor.used_ram_bytes / liveMonitor.total_ram_bytes) * 100)
+            : 0;
+        const readMb = (liveMonitor?.disk_read_bytes_per_sec ?? 0) / (1024 * 1024);
+        const writeMb = (liveMonitor?.disk_write_bytes_per_sec ?? 0) / (1024 * 1024);
+        return (
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 shrink-0 text-[var(--accent-amber-text)]" strokeWidth={1.5} />
+                <div>
+                  <h2 className="text-sm font-medium text-[var(--text-primary)]">
+                    {isTh ? 'มอนิเตอร์ RAM และดิสก์ (เรียลไทม์)' : 'Live RAM & Disk Monitor'}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    {isTh
+                      ? 'อัปเดตทุก 2 วินาที (หยุดอัตโนมัติเมื่อพับหน้าต่างลง System Tray)'
+                      : 'Updates every 2s (auto-pauses when minimized to System Tray)'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={clearingStandby}
+                  onClick={async () => {
+                    setClearingStandby(true);
+                    setStandbyMsg(null);
+                    try {
+                      const res = await backend.clearStandbyRam();
+                      const text = isTh
+                        ? `ล้างแคช RAM เก่าเรียบร้อยแล้ว · คืนพื้นที่ได้ ${formatBytes(res.freed_bytes)}`
+                        : `Cleared Standby RAM · Freed ${formatBytes(res.freed_bytes)}`;
+                      setStandbyMsg({ text, isError: false });
+                      onAppendActivity({
+                        action: 'benchmark',
+                        title: isTh ? 'ล้างแคช RAM เก่า (Clear Standby)' : 'Clear Standby RAM',
+                        detail: text,
+                      });
+                      const next = await backend.getLiveSystemMonitor();
+                      setLiveMonitor(next);
+                    } catch (err) {
+                      setStandbyMsg({
+                        text: err instanceof Error ? err.message : String(err),
+                        isError: true,
+                      });
+                    } finally {
+                      setClearingStandby(false);
+                    }
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  {clearingStandby ? (
+                    <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.5} />
+                  ) : (
+                    <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                  )}
+                  {isTh ? 'ล้างแคช RAM เก่า (Clear Standby)' : 'Clear Standby RAM'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMonitorPaused((p) => !p)}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {monitorPaused ? (
+                    <>
+                      <Play className="h-3 w-3" strokeWidth={1.5} />
+                      {isTh ? 'เล่นต่อ' : 'Resume'}
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-3 w-3" strokeWidth={1.5} />
+                      {isTh ? 'หยุดชั่วคราว' : 'Pause'}
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+            {standbyMsg && (
+              <p
+                className={`mt-2 font-mono text-xs ${
+                  standbyMsg.isError ? 'text-rose-500' : 'text-emerald-500'
+                }`}
+              >
+                {standbyMsg.text}
+              </p>
+            )}
+
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isTh ? 'RAM ใช้งาน (In Use)' : 'RAM In Use'}
+                </div>
+                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+                  {liveMonitor
+                    ? `${formatBytes(liveMonitor.used_ram_bytes)} / ${formatBytes(liveMonitor.total_ram_bytes)}`
+                    : '—'}
+                </div>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+                  <div className="h-full bg-zinc-500" style={{ width: `${usedPct}%` }} />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isTh ? 'Standby Cache (ไฟล์ที่อุ่นรอ)' : 'Standby Cache (Cached)'}
+                </div>
+                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--accent-amber-text)]">
+                  {liveMonitor ? formatBytes(liveMonitor.standby_cache_bytes) : '—'}
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  {isTh ? 'ตรงกับช่อง Cached ใน Task Manager' : 'Matches Cached in Task Manager'}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isTh ? 'RAM ว่างพร้อมใช้ (Available)' : 'Available RAM'}
+                </div>
+                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-emerald-500">
+                  {liveMonitor ? formatBytes(liveMonitor.available_ram_bytes) : '—'}
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  {isTh ? 'Free + Standby ที่เกมดึงใช้ได้ทันที' : 'Free + Standby ready for games'}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isTh ? 'ความเร็วดิสก์รวม (Disk I/O)' : 'Live Disk I/O'}
+                </div>
+                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+                  {liveMonitor ? `R ${readMb.toFixed(1)} · W ${writeMb.toFixed(1)} MB/s` : '—'}
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  {isTh ? 'อ่าน/เขียนจริงจากทุกโปรเซส' : 'Total process read/write rate'}
+                </p>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Before vs After + Storage Impact + RAM Pre-warm */}
       <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
@@ -985,6 +1187,13 @@ export function DashboardView({
         )}
       </div>
       </div>
+
+      {/* Game Storage Map (WizTree style) */}
+      <StorageTreemap
+        projects={projects}
+        language={settings.language}
+        onSelectProject={onOpenProjectDetails}
+      />
 
       {/* Shader Cache Health Check */}
       {shaderCache.length > 0 && (

@@ -162,6 +162,21 @@ export interface PrewarmResult {
   skipped_due_to_ram_limit: boolean;
 }
 
+export interface LiveSystemMonitor {
+  total_ram_bytes: number;
+  used_ram_bytes: number;
+  available_ram_bytes: number;
+  standby_cache_bytes: number;
+  disk_read_bytes_per_sec: number;
+  disk_write_bytes_per_sec: number;
+}
+
+export interface ClearStandbyResult {
+  standby_before_bytes: number;
+  standby_after_bytes: number;
+  freed_bytes: number;
+}
+
 export interface ShaderCacheEntry {
   name: string;
   path: string;
@@ -1033,6 +1048,31 @@ export const backend = {
       available_ram_before_bytes: 18 * GB,
       ram_budget_bytes: 8 * GB,
       skipped_due_to_ram_limit: false,
+    };
+  },
+
+  async getLiveSystemMonitor(): Promise<LiveSystemMonitor> {
+    if (isTauriRuntime()) {
+      return invoke<LiveSystemMonitor>('get_live_system_monitor');
+    }
+    return {
+      total_ram_bytes: 32 * GB,
+      used_ram_bytes: 18 * GB,
+      available_ram_bytes: 14 * GB,
+      standby_cache_bytes: 6 * GB,
+      disk_read_bytes_per_sec: 42 * 1024 * 1024,
+      disk_write_bytes_per_sec: 8 * 1024 * 1024,
+    };
+  },
+
+  async clearStandbyRam(): Promise<ClearStandbyResult> {
+    if (isTauriRuntime()) {
+      return invoke<ClearStandbyResult>('clear_standby_ram');
+    }
+    return {
+      standby_before_bytes: 6 * GB,
+      standby_after_bytes: 512 * 1024 * 1024,
+      freed_bytes: 5.5 * GB,
     };
   },
 
