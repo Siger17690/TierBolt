@@ -505,11 +505,15 @@ export function LibraryView({
                         }
                       })
                     }
-                    disabled={isBusy}
+                    disabled={isBusy || proj.asset_count === 0}
                     title={
-                      isTh
-                        ? 'อ่านไฟล์ Asset ใหญ่เข้า Windows Standby RAM ล่วงหน้าก่อนเปิดเกม (ไม่เขียนลง SSD)'
-                        : 'Read game assets into Windows Standby RAM before launch (zero SSD writes)'
+                      proj.asset_count === 0
+                        ? isTh
+                          ? 'ไม่พบไฟล์ Asset ในโฟลเดอร์นี้ (อาจย้ายหรือถอนการติดตั้งแล้ว)'
+                          : 'No asset files found in this folder (may have been moved or uninstalled)'
+                        : isTh
+                          ? 'อ่านไฟล์ Asset ใหญ่เข้า Windows Standby RAM ล่วงหน้าก่อนเปิดเกม (ไม่เขียนลง SSD)'
+                          : 'Read game assets into Windows Standby RAM before launch (zero SSD writes)'
                     }
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                   >
@@ -585,11 +589,15 @@ export function LibraryView({
                   {(!isBoosted || proj.tiered_size_bytes < proj.total_size_bytes) && (
                     <button
                       onClick={() => onBoostProject(proj.id)}
-                      disabled={isBusy}
+                      disabled={isBusy || proj.asset_count === 0}
                       title={
-                        isTh
-                          ? 'คัดลอกไฟล์ Asset ใหญ่ขึ้น SSD Cache แล้วสร้าง NTFS Symlink (เร่งความเร็วโหลด)'
-                          : 'Copy heavy assets to SSD Cache via NTFS Symlinks for faster loading'
+                        proj.asset_count === 0
+                          ? isTh
+                            ? 'ไม่พบไฟล์ Asset ในโฟลเดอร์นี้ (อาจย้ายหรือถอนการติดตั้งแล้ว)'
+                            : 'No asset files found in this folder (may have been moved or uninstalled)'
+                          : isTh
+                            ? 'คัดลอกไฟล์ Asset ใหญ่ขึ้น SSD Cache แล้วสร้าง NTFS Symlink (เร่งความเร็วโหลด)'
+                            : 'Copy heavy assets to SSD Cache via NTFS Symlinks for faster loading'
                       }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-medium text-[var(--btn-primary-text)] transition-colors hover:bg-[var(--btn-primary-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >
@@ -601,11 +609,15 @@ export function LibraryView({
                   {!hasSsdFiles && !isCompressedStatus(proj.status) && (
                     <button
                       onClick={() => onCompressProject(proj.id, 'Xpress8k')}
-                      disabled={isBusy}
+                      disabled={isBusy || proj.asset_count === 0}
                       title={
-                        isTh
-                          ? 'บีบอัดไฟล์เกมบน HDD ด้วย Windows XPRESS8K เพื่อประหยัดพื้นที่ (ไม่ใช้พื้นที่ SSD)'
-                          : 'Compress game assets on HDD with Windows XPRESS8K to save space (0 SSD usage)'
+                        proj.asset_count === 0
+                          ? isTh
+                            ? 'ไม่พบไฟล์ Asset ในโฟลเดอร์นี้ (อาจย้ายหรือถอนการติดตั้งแล้ว)'
+                            : 'No asset files found in this folder (may have been moved or uninstalled)'
+                          : isTh
+                            ? 'บีบอัดไฟล์เกมบน HDD ด้วย Windows XPRESS8K เพื่อประหยัดพื้นที่ (ไม่ใช้พื้นที่ SSD)'
+                            : 'Compress game assets on HDD with Windows XPRESS8K to save space (0 SSD usage)'
                       }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-input)]"
                     >

@@ -80,7 +80,9 @@ function loadTelemetryCache(): TelemetryCache {
       const parsed = JSON.parse(raw) as Partial<TelemetryCache>;
       return {
         stats: parsed.stats ?? null,
-        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+        projects: Array.isArray(parsed.projects)
+          ? parsed.projects.map((p) => ({ ...p, is_playing: false }))
+          : [],
         ramDisk: parsed.ramDisk ?? null,
         recovery: parsed.recovery ?? null,
         runtimeInfo: parsed.runtimeInfo ?? null,
@@ -201,6 +203,11 @@ export default function App() {
     setSettings(next);
   };
 
+  const mergeLivePlaying = useCallback((prev: ProjectItem[], next: ProjectItem[]): ProjectItem[] => {
+    const playingIds = new Set(prev.filter((p) => p.is_playing).map((p) => p.id));
+    return next.map((p) => ({ ...p, is_playing: playingIds.has(p.id) }));
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const results = await Promise.allSettled([
       backend.getDashboardStats(),
@@ -212,7 +219,10 @@ export default function App() {
       backend.getShaderCacheHealth(),
     ]);
     if (results[0].status === 'fulfilled') setStats(results[0].value);
-    if (results[1].status === 'fulfilled') setProjects(results[1].value);
+    if (results[1].status === 'fulfilled') {
+      const nextProjects = results[1].value;
+      setProjects((prev) => mergeLivePlaying(prev, nextProjects));
+    }
     if (results[2].status === 'fulfilled') setRamDisk(results[2].value);
     if (results[3].status === 'fulfilled') setRecovery(results[3].value);
     if (results[4].status === 'fulfilled') setRuntimeInfo(results[4].value);
@@ -246,7 +256,7 @@ export default function App() {
           backend.getShaderCacheHealth(),
         ]);
         setStats(nextStats);
-        setProjects(nextProjects);
+        setProjects((prev) => mergeLivePlaying(prev, nextProjects));
         setRecovery(nextRecovery);
         setRuntimeInfo(nextRuntime);
         setDrives(nextDrives);
@@ -256,7 +266,7 @@ export default function App() {
           backend.getProjects(),
           backend.getRuntimeInfo(),
         ]);
-        setProjects(nextProjects);
+        setProjects((prev) => mergeLivePlaying(prev, nextProjects));
         setRuntimeInfo(nextRuntime);
       } else if (tab === 'ramdisk') {
         const [nextRam, nextRuntime] = await Promise.all([

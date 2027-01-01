@@ -554,7 +554,8 @@ function loadMockProjects(): ProjectItem[] {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return isTauriRuntime() ? [] : [...INITIAL_MOCK_PROJECTS];
-    return JSON.parse(raw) as ProjectItem[];
+    const parsed = JSON.parse(raw) as ProjectItem[];
+    return parsed.map((p) => ({ ...p, is_playing: false }));
   } catch {
     return isTauriRuntime() ? [] : [...INITIAL_MOCK_PROJECTS];
   }
@@ -562,8 +563,10 @@ function loadMockProjects(): ProjectItem[] {
 
 function saveMockProjects(projects: ProjectItem[]): void {
   const key = isTauriRuntime() ? TAURI_PROJECTS_STORAGE_KEY : PROJECTS_STORAGE_KEY;
-  localStorage.setItem(key, JSON.stringify(projects));
-  persistUiStateToDisk('projects.json', projects);
+  // Never persist live runtime playing status to disk or localStorage.
+  const sanitized = projects.map((p) => ({ ...p, is_playing: false }));
+  localStorage.setItem(key, JSON.stringify(sanitized));
+  persistUiStateToDisk('projects.json', sanitized);
 }
 
 // --- Unified Backend API ---
@@ -631,7 +634,11 @@ export const backend = {
       whitelistExtensions: mergeWhitelistExtensions(diskSettings.whitelistExtensions),
       geminiApiKey: resolvedKey,
     };
-    localStorage.setItem(TAURI_PROJECTS_STORAGE_KEY, JSON.stringify(diskProjects));
+    const cleanProjects = diskProjects.map((p) => ({ ...p, is_playing: false }));
+    localStorage.setItem(TAURI_PROJECTS_STORAGE_KEY, JSON.stringify(cleanProjects));
+    if (diskProjects.some((p) => p.is_playing)) {
+      persistUiStateToDisk('projects.json', cleanProjects);
+    }
     localStorage.setItem(
       SETTINGS_STORAGE_KEY,
       JSON.stringify({ ...mergedSettings, geminiApiKey: '' }),
@@ -640,7 +647,7 @@ export const backend = {
     localStorage.setItem(IGNORED_ROOTS_KEY, JSON.stringify(diskIgnored));
 
     return {
-      projects: diskProjects,
+      projects: cleanProjects,
       settings: mergedSettings,
       activityLog: diskActivity,
     };
