@@ -575,10 +575,6 @@ export function DashboardView({
       {/* Live RAM & Disk Monitor */}
       {(() => {
         const isTh = settings.language === 'th';
-        const usedPct =
-          liveMonitor && liveMonitor.total_ram_bytes > 0
-            ? Math.min(100, (liveMonitor.used_ram_bytes / liveMonitor.total_ram_bytes) * 100)
-            : 0;
         const readMb = (liveMonitor?.disk_read_bytes_per_sec ?? 0) / (1024 * 1024);
         const writeMb = (liveMonitor?.disk_write_bytes_per_sec ?? 0) / (1024 * 1024);
         return (
@@ -664,57 +660,165 @@ export function DashboardView({
               </p>
             )}
 
-            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-xs text-[var(--text-muted)]">
-                  {isTh ? 'RAM ใช้งาน (In Use)' : 'RAM In Use'}
-                </div>
-                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-                  {liveMonitor
-                    ? `${formatBytes(liveMonitor.used_ram_bytes)} / ${formatBytes(liveMonitor.total_ram_bytes)}`
-                    : '—'}
-                </div>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
-                  <div className="h-full bg-zinc-500" style={{ width: `${usedPct}%` }} />
-                </div>
-              </div>
+            {(() => {
+              const totalBytes = liveMonitor?.total_ram_bytes ?? 0;
+              const usedBytes = liveMonitor?.used_ram_bytes ?? 0;
+              const availBytes = liveMonitor?.available_ram_bytes ?? 0;
+              const standbyBytes = Math.min(liveMonitor?.standby_cache_bytes ?? 0, availBytes);
+              const freeBytes = Math.max(0, availBytes - standbyBytes);
 
-              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-xs text-[var(--text-muted)]">
-                  {isTh ? 'Standby Cache (ไฟล์ที่อุ่นรอ)' : 'Standby Cache (Cached)'}
-                </div>
-                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--accent-amber-text)]">
-                  {liveMonitor ? formatBytes(liveMonitor.standby_cache_bytes) : '—'}
-                </div>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  {isTh ? 'ตรงกับช่อง Cached ใน Task Manager' : 'Matches Cached in Task Manager'}
-                </p>
-              </div>
+              const pct = (val: number) => (totalBytes > 0 ? (val / totalBytes) * 100 : 0);
+              const usedP = pct(usedBytes);
+              const standbyP = pct(standbyBytes);
+              const freeP = Math.max(0, 100 - usedP - standbyP);
 
-              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-xs text-[var(--text-muted)]">
-                  {isTh ? 'RAM ว่างพร้อมใช้ (Available)' : 'Available RAM'}
-                </div>
-                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-emerald-500">
-                  {liveMonitor ? formatBytes(liveMonitor.available_ram_bytes) : '—'}
-                </div>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  {isTh ? 'Free + Standby ที่เกมดึงใช้ได้ทันที' : 'Free + Standby ready for games'}
-                </p>
-              </div>
+              const totalIo = readMb + writeMb;
+              const readIoP = totalIo > 0 ? (readMb / totalIo) * 100 : 50;
+              const writeIoP = totalIo > 0 ? 100 - readIoP : 50;
 
-              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-                <div className="text-xs text-[var(--text-muted)]">
-                  {isTh ? 'ความเร็วดิสก์รวม (Disk I/O)' : 'Live Disk I/O'}
+              return (
+                <div className="mt-4 space-y-3">
+                  {/* WizTree-style Proportional RAM Map */}
+                  <div>
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {isTh
+                          ? `แผนผังหน่วยความจำ RAM (ทั้งหมด ${totalBytes > 0 ? formatBytes(totalBytes) : '—'})`
+                          : `RAM Map (Total ${totalBytes > 0 ? formatBytes(totalBytes) : '—'})`}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="h-2.5 w-2.5 rounded-sm bg-sky-600" />
+                          {isTh ? 'RAM ใช้งาน' : 'In Use'}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="h-2.5 w-2.5 rounded-sm bg-amber-500" />
+                          {isTh ? 'Standby Cache (ไฟล์ที่อุ่นรอ)' : 'Standby Cache'}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="h-2.5 w-2.5 rounded-sm bg-emerald-600" />
+                          {isTh ? 'RAM ว่างจริง' : 'Free RAM'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex h-20 w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+                      {liveMonitor ? (
+                        <>
+                          {usedP > 0 && (
+                            <div
+                              style={{ width: `${usedP}%` }}
+                              title={`${isTh ? 'RAM ใช้งาน (In Use)' : 'RAM In Use'}: ${formatBytes(usedBytes)} (${usedP.toFixed(1)}%)`}
+                              className="flex h-full flex-col justify-between overflow-hidden border-r border-sky-300/30 bg-sky-700/85 p-2 text-white transition-all duration-300"
+                            >
+                              {usedP >= 14 && (
+                                <>
+                                  <span className="truncate text-[11px] font-medium leading-tight">
+                                    {isTh ? 'RAM ใช้งาน' : 'In Use'}
+                                  </span>
+                                  <span className="truncate font-mono text-xs font-medium tabular-nums text-white/95">
+                                    {formatBytes(usedBytes)} · {usedP.toFixed(0)}%
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                          {standbyP > 0 && (
+                            <div
+                              style={{ width: `${standbyP}%` }}
+                              title={`${isTh ? 'Standby Cache (ตรงกับช่อง Cached ใน Task Manager)' : 'Standby Cache (matches Cached in Task Manager)'}: ${formatBytes(standbyBytes)} (${standbyP.toFixed(1)}%)`}
+                              className="flex h-full flex-col justify-between overflow-hidden border-r border-amber-300/30 bg-amber-600/85 p-2 text-white transition-all duration-300"
+                            >
+                              {standbyP >= 12 && (
+                                <>
+                                  <span className="truncate text-[11px] font-medium leading-tight">
+                                    {isTh ? 'Standby Cache' : 'Standby'}
+                                  </span>
+                                  <span className="truncate font-mono text-xs font-medium tabular-nums text-white/95">
+                                    {formatBytes(standbyBytes)} · {standbyP.toFixed(0)}%
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                          {freeP > 0 && (
+                            <div
+                              style={{ width: `${freeP}%` }}
+                              title={`${isTh ? 'RAM ว่างจริง (Free RAM)' : 'Free RAM'}: ${formatBytes(freeBytes)} (${freeP.toFixed(1)}%)`}
+                              className="flex h-full flex-col justify-between overflow-hidden bg-emerald-700/85 p-2 text-white transition-all duration-300"
+                            >
+                              {freeP >= 12 && (
+                                <>
+                                  <span className="truncate text-[11px] font-medium leading-tight">
+                                    {isTh ? 'RAM ว่างจริง' : 'Free'}
+                                  </span>
+                                  <span className="truncate font-mono text-xs font-medium tabular-nums text-white/95">
+                                    {formatBytes(freeBytes)} · {freeP.toFixed(0)}%
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-xs text-[var(--text-muted)]">
+                          {isTh ? 'กำลังโหลดข้อมูล RAM...' : 'Loading RAM telemetry...'}
+                        </div>
+                      )}
+                    </div>
+
+                    {liveMonitor && (
+                      <div className="mt-2 grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                        <div className="truncate rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
+                          <span className="text-[var(--text-muted)]">{isTh ? 'ใช้งาน: ' : 'Used: '}</span>
+                          <span className="font-medium text-[var(--text-primary)]">{formatBytes(usedBytes)}</span>
+                        </div>
+                        <div className="truncate rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
+                          <span className="text-[var(--text-muted)]">{isTh ? 'อุ่นรอ (Cached): ' : 'Cached: '}</span>
+                          <span className="font-medium text-[var(--accent-amber-text)]">{formatBytes(standbyBytes)}</span>
+                        </div>
+                        <div className="truncate rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
+                          <span className="text-[var(--text-muted)]">{isTh ? 'พร้อมใช้ (Avail): ' : 'Avail: '}</span>
+                          <span className="font-medium text-emerald-500">{formatBytes(availBytes)}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Proportional Disk I/O Read vs Write Bar */}
+                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {isTh ? 'ความเร็วดิสก์รวม (Disk I/O)' : 'Live Disk I/O'}
+                      </span>
+                      <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                        {liveMonitor
+                          ? `Read ${readMb.toFixed(1)} MB/s · Write ${writeMb.toFixed(1)} MB/s`
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="mt-2 flex h-3 w-full overflow-hidden rounded-sm bg-[var(--bg-track)]">
+                      {totalIo > 0 ? (
+                        <>
+                          <div
+                            style={{ width: `${readIoP}%` }}
+                            className="h-full bg-amber-500 transition-all duration-300"
+                            title={`Read: ${readMb.toFixed(1)} MB/s`}
+                          />
+                          <div
+                            style={{ width: `${writeIoP}%` }}
+                            className="h-full bg-sky-500 transition-all duration-300"
+                            title={`Write: ${writeMb.toFixed(1)} MB/s`}
+                          />
+                        </>
+                      ) : (
+                        <div className="h-full w-full bg-[var(--bg-track)]" />
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-                  {liveMonitor ? `R ${readMb.toFixed(1)} · W ${writeMb.toFixed(1)} MB/s` : '—'}
-                </div>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  {isTh ? 'อ่าน/เขียนจริงจากทุกโปรเซส' : 'Total process read/write rate'}
-                </p>
-              </div>
-            </div>
+              );
+            })()}
           </div>
         );
       })()}
