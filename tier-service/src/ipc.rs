@@ -313,8 +313,9 @@ impl ServiceState {
                 }
                 let mut cfg = self.watcher_config.lock().await;
                 cfg.ssd_cache_dir = ssd_cache_dir;
-                cfg.ssd_quota_bytes = ssd_quota_bytes;
-                cfg.cooldown_secs = cooldown_secs;
+                // Enforce safe minimums so 0 cannot trigger immediate eviction / SSD TBW wear.
+                cfg.ssd_quota_bytes = ssd_quota_bytes.max(1024 * 1024 * 1024);
+                cfg.cooldown_secs = cooldown_secs.max(3600);
                 cfg.pinned_roots = pinned_roots;
                 IpcResponse::Ok
             }

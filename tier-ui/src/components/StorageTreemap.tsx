@@ -179,7 +179,7 @@ export function StorageTreemap({ projects, language, onSelectProject }: StorageT
                     width: `${rect.w}%`,
                     height: `${rect.h}%`,
                   }}
-                  className={`absolute flex flex-col items-start justify-start overflow-hidden border p-1.5 text-left text-white transition-colors focus:outline-none focus:ring-2 focus:ring-white/70 ${rect.colorClass}`}
+                  className={`absolute flex flex-col items-start justify-start overflow-hidden border p-1.5 text-left text-white transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--text-primary)] ${rect.colorClass}`}
                 >
                   {showTitle && (
                     <span className="w-full truncate text-[11px] font-medium leading-tight drop-shadow-sm">

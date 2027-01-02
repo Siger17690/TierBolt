@@ -1407,6 +1407,64 @@ async fn boost_project(
     .map_err(|e| format!("boost task failed: {e}"))?
 }
 
+fn dir_size_recursive(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_recursive(&p));
+            }
+        }
+    }
+    total
+}
+
+fn cleanup_orphaned_ssd_cache(project_root: &Path, ssd_cache_dir: &Path) -> Result<u64, String> {
+    // Safety guardrail: never delete SSD cache while the original HDD game folder still exists.
+    if project_root.exists() {
+        return Ok(0);
+    }
+    let game_cache_root = per_game_cache_root(ssd_cache_dir, project_root);
+    if !game_cache_root.exists() {
+        return Ok(0);
+    }
+    validate_safe_path(&game_cache_root).map_err(|e| e.to_string())?;
+    let cleaned_bytes = dir_size_recursive(&game_cache_root);
+    std::fs::remove_dir_all(&game_cache_root)
+        .map_err(|e| format!("Failed to remove orphaned SSD cache '{}': {e}", game_cache_root.display()))?;
+    append_log(
+        "INFO",
+        &format!(
+            "cleanup_orphaned_ssd_cache: removed '{}' ({} bytes)",
+            game_cache_root.display(),
+            cleaned_bytes
+        ),
+    );
+    Ok(cleaned_bytes)
+}
+
+#[tauri::command]
+async fn cleanup_uninstalled_project_cache(
+    project_root: String,
+    ssd_cache_dir: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        let root_path = PathBuf::from(&project_root);
+        let cache_base = PathBuf::from(&ssd_cache_dir);
+        validate_safe_path(&root_path).map_err(|e| e.to_string())?;
+        validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
+        cleanup_orphaned_ssd_cache(&root_path, &cache_base)
+    })
+    .await
+    .map_err(|e| format!("cleanup task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn restore_project(
     app: tauri::AppHandle,
@@ -1425,6 +1483,10 @@ async fn restore_project(
         let cache_base = PathBuf::from(&ssd_cache_root);
         validate_safe_path(&root_path).map_err(|e| e.to_string())?;
         validate_safe_path(&cache_base).map_err(|e| e.to_string())?;
+        if !root_path.exists() {
+            let _ = cleanup_orphaned_ssd_cache(&root_path, &cache_base)?;
+            return Ok(0);
+        }
         let game_cache_root = per_game_cache_root(&cache_base, &root_path);
         let cfg = config.unwrap_or_default();
         let assets = scan_directory(&root_path, &cfg).map_err(|e| e.to_string())?;
@@ -1770,8 +1832,10 @@ fn sync_ramdisk(mount_point: String, backup_dir: String) -> Result<RamDiskStatus
 fn open_developer_settings() -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         Command::new("cmd.exe")
             .args(["/C", "start", "ms-settings:developers"])
+            .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| format!("failed to open Windows Developer Settings: {e}"))?;
         Ok(())
@@ -2622,9 +2686,16 @@ fn purge_standby_list_win() -> Result<(), String> {
             }],
         };
         let adj_res = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let adj_err = windows::Win32::Foundation::GetLastError();
         let _ = CloseHandle(token);
         if let Err(e) = adj_res {
             return Err(format!("AdjustTokenPrivileges failed: {e}"));
+        }
+        if adj_err == windows::Win32::Foundation::ERROR_NOT_ALL_ASSIGNED {
+            return Err(
+                "Administrator privileges required to purge Windows Standby List (run TierBolt as Administrator)."
+                    .to_string(),
+            );
         }
 
         let mut command: u32 = MEMORY_PURGE_STANDBY_LIST;
@@ -3853,6 +3924,7 @@ pub fn run() {
             cancel_project_operation,
             boost_project,
             restore_project,
+            cleanup_uninstalled_project_cache,
             compress_project,
             optimize_hdd_drive,
             prewarm_project_to_ram,

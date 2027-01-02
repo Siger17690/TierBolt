@@ -955,7 +955,16 @@ export const backend = {
   },
 
   async removeProject(projectId: string): Promise<ProjectItem[]> {
-    const updated = loadMockProjects().filter((p) => p.id !== projectId);
+    const existing = loadMockProjects();
+    const target = existing.find((p) => p.id === projectId);
+    if (isTauriRuntime() && target) {
+      const settings = loadSettings();
+      await invoke<number>('cleanup_uninstalled_project_cache', {
+        projectRoot: target.root_path,
+        ssdCacheDir: settings.ssdCachePath,
+      }).catch(() => 0);
+    }
+    const updated = existing.filter((p) => p.id !== projectId);
     saveMockProjects(updated);
     return updated;
   },

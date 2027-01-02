@@ -557,9 +557,9 @@ export default function App() {
   const handleSyncProjectDiskState = useCallback(
     (id: string, ssdBytes: number, totalBytes: number, assetCount: number) => {
       const updated = backend.syncProjectDiskState(id, ssdBytes, totalBytes, assetCount);
-      setProjects(updated);
+      setProjects((prev) => mergeLivePlaying(prev, updated));
     },
-    [],
+    [mergeLivePlaying],
   );
 
   const handleUpdateProjectThreshold = async (id: string, minFileSizeMb: number) => {
